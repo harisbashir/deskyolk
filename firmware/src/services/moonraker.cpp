@@ -5,9 +5,11 @@
 #include <HTTPClient.h>
 #include <WebSocketsClient.h>
 #include <WiFi.h>
+#include <lwip/sockets.h>
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 #include "services/printers.h"
 #include "services/settings.h"
@@ -29,6 +31,9 @@ constexpr uint32_t kCallTimeoutMs = 5000;
 constexpr uint32_t kGcodeTimeoutMs = 120000;  // G28, M109 and friends reply when done
 constexpr uint32_t kOfflineGraceMs = 3000;    // heartbeat finds a dead link in ≤ 6 s
 constexpr uint32_t kResubscribeMs = 3000;
+constexpr uint32_t kPingMs = 2000;
+constexpr uint32_t kSilentMs = 6000;   // no frame (or pong) for this long: the link is dead
+constexpr uint32_t kStuckMs = 2000;    // pings refused for this long: drop the link
 constexpr int kMaxPending = 8;
 constexpr size_t kMacroLen = 32;
 
@@ -67,7 +72,10 @@ struct Config {
 QueueHandle_t g_events = nullptr;
 QueueHandle_t g_calls = nullptr;
 QueueHandle_t g_fetches = nullptr;
-QueueHandle_t g_cfg = nullptr;
+// The newest config not yet applied, handed over by pointer: a ~1 KB queue item and
+// its copy on the socket task would sit in the heap for good.
+Config* g_cfg = nullptr;
+portMUX_TYPE g_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool g_connected[kMaxPrinters] = {};
 
 // ---- UI-side state -----------------------------------------------------------
@@ -116,11 +124,60 @@ struct PendingCall {
 // Two tasks touch a Conn: the socket task (connect, loop, subscribe, HTTP) and the
 // call task (send). `lock` guards ws, pending and next_id; the socket task holds it
 // while it services this one socket, never while it works on another.
+// A blocked write hangs the board. WiFiClient::write retries a refused send for
+// about 10 s, and the library's own write loop retries that again. All that time
+// the socket task reads no socket, and their unread frames pin the Wi-Fi driver's
+// RX buffers. ACKs stop getting in, so the send never clears. The whole network
+// stack stalls, the companion link with it, until the socket closes. So this
+// client never writes through the library once connected. Frames go out
+// non-blocking (send_now), and a socket that keeps refusing them is closed
+// without the close handshake. The library's loop() still reads; it only writes
+// for the handshake and to answer pings, which Moonraker doesn't send.
+class MrSocket : public WebSocketsClient {
+ public:
+  // false if nothing was sent: try again later. A frame half sent can't be
+  // finished or taken back, so that drops the link.
+  bool send_now(uint8_t opcode, const char* data, size_t len) {
+    const int fd = _client.tcp ? _client.tcp->fd() : -1;
+    if (fd < 0) return false;
+    const size_t head = len < 126 ? 6 : len < 65536 ? 8 : 14;
+    auto* buf = static_cast<uint8_t*>(malloc(head + len));
+    if (!buf) return false;
+    size_t i = 0;
+    buf[i++] = 0x80 | opcode;  // FIN, one frame
+    if (len < 126) {
+      buf[i++] = 0x80 | len;  // masked, as every client frame must be
+    } else if (len < 65536) {
+      buf[i++] = 0x80 | 126;
+      buf[i++] = len >> 8;
+      buf[i++] = len & 0xFF;
+    } else {
+      buf[i++] = 0x80 | 127;
+      for (int b = 7; b >= 0; --b) buf[i++] = b < 4 ? (uint64_t(len) >> (8 * b)) & 0xFF : 0;
+    }
+    const uint32_t mask = esp_random();
+    memcpy(buf + i, &mask, 4);
+    const uint8_t* m = buf + i;
+    i += 4;
+    for (size_t k = 0; k < len; ++k) buf[i + k] = uint8_t(data[k]) ^ m[k & 3];
+    const int sent = send(fd, buf, head + len, MSG_DONTWAIT);
+    free(buf);
+    if (sent == int(head + len)) return true;
+    if (sent > 0) drop();
+    return false;
+  }
+  bool has_data() const { return _client.tcp && _client.tcp->available() > 0; }
+  // The next loop() sees the socket gone and reports WStype_DISCONNECTED.
+  void drop() {
+    if (_client.tcp) _client.tcp->stop();
+  }
+};
+
 struct Conn {
   SemaphoreHandle_t lock = nullptr;
   uint32_t gen = 0;  // written only by the socket task, under lock
   uint32_t next_id = 1;
-  WebSocketsClient* ws = nullptr;
+  MrSocket* ws = nullptr;
   char url[96] = {};
   char key[64] = {};
   MoonrakerUrl addr{};
@@ -129,12 +186,18 @@ struct Conn {
   bool subscribed = false;
   uint32_t subscribe_at = 0;
   uint32_t down_since = 0;
+  uint32_t last_rx = 0;
+  uint32_t last_ping = 0;
+  uint32_t stuck_since = 0;  // 0 while the socket can take a write
   bool offline_posted = false;
 };
-Conn* g_conns = nullptr;  // [kMaxPrinters], on the heap (see g_ui)
+// Made the first time a slot gets a Klipper address and kept from then on, so the
+// call task can't be left holding a freed one. Heap is tight: Wi-Fi needs ~1.6 KB
+// blocks for every frame it receives, so six idle slots mustn't hold memory.
+Conn* volatile g_conns[kMaxPrinters] = {};
 
 void post(uint8_t slot, Ev kind, void* data, size_t count) {
-  Event ev{kind, slot, g_conns[slot].gen, data, count};
+  Event ev{kind, slot, g_conns[slot] ? g_conns[slot]->gen : 0, data, count};
   if (xQueueSend(g_events, &ev, 0) != pdTRUE) free(data);
 }
 
@@ -174,7 +237,7 @@ bool send_rpc(Conn& c, Pending kind, const char* method, const char* params, uin
   msg += R"(,"id":)";
   msg += p->id;
   msg += '}';
-  if (!c.ws->sendTXT(msg)) {
+  if (!c.ws->send_now(0x1, msg.c_str(), msg.length())) {
     p->kind = Pending::None;
     return false;
   }
@@ -232,7 +295,7 @@ void handle_macros(uint8_t slot, const char* msg, size_t len) {
 
 // The handlers below run inside a socket's loop() on the socket task, with its lock held.
 void handle_response(uint8_t slot, const char* msg, size_t len) {
-  Conn& c = g_conns[slot];
+  Conn& c = *g_conns[slot];
   JsonDocument filter;
   filter["id"] = true;
   filter["error"]["message"] = true;
@@ -270,7 +333,7 @@ void handle_response(uint8_t slot, const char* msg, size_t len) {
 }
 
 void handle_text(uint8_t slot, const char* msg, size_t len) {
-  Conn& c = g_conns[slot];
+  Conn& c = *g_conns[slot];
   static const char kMethod[] = "\"method\":\"";
   size_t rest;
   if (const char* m = after_key(msg, len, kMethod, rest)) {
@@ -293,9 +356,12 @@ void handle_text(uint8_t slot, const char* msg, size_t len) {
 
 // Runs inside the socket's own loop() or send, with its lock held.
 void on_ws(uint8_t slot, WStype_t type, uint8_t* payload, size_t len) {
-  Conn& c = g_conns[slot];
+  Conn& c = *g_conns[slot];
+  c.last_rx = millis();
   switch (type) {
     case WStype_CONNECTED:
+      c.last_ping = c.last_rx;
+      c.stuck_since = 0;
       g_connected[slot] = true;
       c.subscribed = false;
       c.offline_posted = false;
@@ -335,7 +401,7 @@ bool http_get(const Conn& c, HTTPClient& http, const String& path) {
 
 void fetch_files(uint8_t slot) {
   HTTPClient http;
-  if (!http_get(g_conns[slot], http, "/server/files/list?root=gcodes")) {
+  if (!http_get(*g_conns[slot], http, "/server/files/list?root=gcodes")) {
     banner(slot, "files", "Couldn't load the file list");
     return;
   }
@@ -373,7 +439,7 @@ void fetch_files(uint8_t slot) {
 
 void fetch_objects(uint8_t slot) {
   HTTPClient http;
-  if (!http_get(g_conns[slot], http, "/printer/objects/query?exclude_object=objects,excluded_objects")) return;
+  if (!http_get(*g_conns[slot], http, "/printer/objects/query?exclude_object=objects,excluded_objects")) return;
   JsonDocument filter;
   filter["result"]["status"]["exclude_object"]["objects"][0]["name"] = true;
   filter["result"]["status"]["exclude_object"]["excluded_objects"] = true;
@@ -388,7 +454,7 @@ void fetch_objects(uint8_t slot) {
 
 // Socket task, with c.lock held.
 void apply_slot(uint8_t slot, const char* url, const char* key, uint32_t gen) {
-  Conn& c = g_conns[slot];
+  Conn& c = *g_conns[slot];
   c.gen = gen;
   if (!strcmp(c.url, url) && !strcmp(c.key, key)) return;  // unchanged: keep the link
   strlcpy(c.url, url, sizeof c.url);
@@ -407,7 +473,7 @@ void apply_slot(uint8_t slot, const char* url, const char* key, uint32_t gen) {
     return;
   }
   if (!c.ws) {
-    c.ws = new WebSocketsClient();
+    c.ws = new MrSocket();
     c.ws->onEvent([slot](WStype_t type, uint8_t* payload, size_t len) { on_ws(slot, type, payload, len); });
   }
   if (key[0]) {
@@ -419,12 +485,22 @@ void apply_slot(uint8_t slot, const char* url, const char* key, uint32_t gen) {
   }
   c.ws->begin(c.addr.host, c.addr.port, "/websocket");
   c.ws->setReconnectInterval(1000);
-  c.ws->enableHeartbeat(2000, 2000, 2);
+  // Our own heartbeat (service()): the library's would ping a full send buffer.
 }
 
 void apply_config(const Config& cfg) {
   for (uint8_t i = 0; i < kMaxPrinters; ++i) {
-    Conn& c = g_conns[i];
+    if (!g_conns[i]) {
+      if (!cfg.url[i][0]) continue;
+      auto* fresh = new (std::nothrow) Conn();
+      if (!fresh) continue;
+      if (!(fresh->lock = xSemaphoreCreateMutex())) {
+        delete fresh;
+        continue;
+      }
+      g_conns[i] = fresh;
+    }
+    Conn& c = *g_conns[i];
     xSemaphoreTake(c.lock, portMAX_DELAY);
     apply_slot(i, cfg.url[i], cfg.key[i], cfg.gen[i]);
     xSemaphoreGive(c.lock);
@@ -434,17 +510,17 @@ void apply_config(const Config& cfg) {
 // Call task. Waits for the socket only while the socket task services that one
 // socket; a connected socket's loop() is quick, and one that's down fails here first.
 void run_call(const Command& cmd) {
-  Conn& c = g_conns[cmd.slot];
+  Conn* c = g_conns[cmd.slot];
   const bool gcode = cmd.kind == Cmd::Call && !strcmp(cmd.method, "printer.gcode.script");
   bool sent = false, stale = false;
-  if (g_connected[cmd.slot] && xSemaphoreTake(c.lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
-    stale = cmd.gen != c.gen;  // the slot holds another printer now: never send it this
-    if (!stale && c.have_url && g_connected[cmd.slot]) {
+  if (c && g_connected[cmd.slot] && xSemaphoreTake(c->lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    stale = cmd.gen != c->gen;  // the slot holds another printer now: never send it this
+    if (!stale && c->have_url && g_connected[cmd.slot]) {
       sent = cmd.kind == Cmd::Call
-                 ? send_rpc(c, Pending::Call, cmd.method, cmd.params, gcode ? kGcodeTimeoutMs : kCallTimeoutMs)
-                 : send_rpc(c, Pending::Macros, "printer.objects.list", nullptr, kCallTimeoutMs);
+                 ? send_rpc(*c, Pending::Call, cmd.method, cmd.params, gcode ? kGcodeTimeoutMs : kCallTimeoutMs)
+                 : send_rpc(*c, Pending::Macros, "printer.objects.list", nullptr, kCallTimeoutMs);
     }
-    xSemaphoreGive(c.lock);
+    xSemaphoreGive(c->lock);
   }
   if (!sent && !stale && cmd.kind == Cmd::Call) banner(cmd.slot, cmd.method, "Printer isn't connected");
 }
@@ -460,11 +536,29 @@ void call_task(void*) {
 
 // Socket task, with c.lock held.
 void service(uint8_t slot, uint32_t now) {
-  Conn& c = g_conns[slot];
+  Conn& c = *g_conns[slot];
   if (!c.have_url) return;
   const bool up = g_connected[slot];
   if (WiFi.status() == WL_CONNECTED) {
     c.ws->loop();
+    // loop() handles one frame; read what's queued so it doesn't pin RX buffers.
+    for (int n = 0; n < 8 && g_connected[slot] && c.ws->has_data(); ++n) c.ws->loop();
+    now = millis();  // the frames just read moved last_rx past the caller's time
+    if (up && g_connected[slot]) {
+      if (now - c.last_ping >= kPingMs) {
+        if (c.ws->send_now(0x9, nullptr, 0)) {
+          c.last_ping = now;
+          c.stuck_since = 0;
+        } else if (!c.stuck_since) {
+          c.stuck_since = now | 1;
+        }
+      }
+      if ((c.stuck_since && now - c.stuck_since >= kStuckMs) || now - c.last_rx >= kSilentMs) {
+        log_w("printer %u link stalled, reconnecting", slot);
+        c.stuck_since = 0;
+        c.ws->drop();
+      }
+    }
     if (!up) {
       // Back off 1 → 30 s: half the time we've been down.
       uint32_t down = now - c.down_since;
@@ -486,12 +580,19 @@ void service(uint8_t slot, uint32_t now) {
 }
 
 void socket_task(void*) {
-  auto* cfg = static_cast<Config*>(malloc(sizeof(Config)));  // too big for this stack
   for (;;) {
-    if (cfg && xQueueReceive(g_cfg, cfg, 0) == pdTRUE) apply_config(*cfg);
+    portENTER_CRITICAL(&g_cfg_mux);
+    Config* cfg = g_cfg;
+    g_cfg = nullptr;
+    portEXIT_CRITICAL(&g_cfg_mux);
+    if (cfg) {
+      apply_config(*cfg);
+      free(cfg);
+    }
 
     for (uint8_t i = 0; i < kMaxPrinters; ++i) {
-      Conn& c = g_conns[i];
+      if (!g_conns[i]) continue;
+      Conn& c = *g_conns[i];
       xSemaphoreTake(c.lock, portMAX_DELAY);
       service(i, millis());
       xSemaphoreGive(c.lock);
@@ -500,7 +601,8 @@ void socket_task(void*) {
     Command cmd;
     while (xQueueReceive(g_fetches, &cmd, 0) == pdTRUE) {
       // gen is written only on this task, so it can be read without the lock.
-      if (cmd.slot < kMaxPrinters && g_conns[cmd.slot].have_url && cmd.gen == g_conns[cmd.slot].gen) {
+      const Conn* c = cmd.slot < kMaxPrinters ? g_conns[cmd.slot] : nullptr;
+      if (c && c->have_url && cmd.gen == c->gen) {
         if (cmd.kind == Cmd::Files) fetch_files(cmd.slot);
         else fetch_objects(cmd.slot);
       }
@@ -527,15 +629,13 @@ bool queue_cmd(int slot, Cmd kind, const char* method, const char* params) {
 
 void moonraker_begin() {
   moonraker_reset(g_blank.printer);
-  g_conns = new Conn[kMaxPrinters];
-  for (int i = 0; i < kMaxPrinters; ++i) g_conns[i].lock = xSemaphoreCreateMutex();
   g_events = xQueueCreate(16, sizeof(Event));
   g_calls = xQueueCreate(8, sizeof(Command));
-  g_fetches = xQueueCreate(8, sizeof(Command));
-  g_cfg = xQueueCreate(1, sizeof(Config));
+  g_fetches = xQueueCreate(4, sizeof(Command));
   xTaskCreatePinnedToCore(socket_task, "moonraker", 6656, nullptr, 1, nullptr, 0);
   // Above the socket task, so a queued call goes out as soon as its socket is free.
-  xTaskCreatePinnedToCore(call_task, "moonraker_call", 4096, nullptr, 2, nullptr, 0);
+  // Under 1 KB of stack is used: a send is a few small buffers.
+  xTaskCreatePinnedToCore(call_task, "moonraker_call", 2560, nullptr, 2, nullptr, 0);
   moonraker_reconfigure();
 }
 
@@ -576,8 +676,11 @@ void moonraker_reconfigure() {
       g_ui[i]->gen = g_gen[i];
     }
   }
-  if (g_cfg) xQueueOverwrite(g_cfg, c);
-  free(c);
+  portENTER_CRITICAL(&g_cfg_mux);
+  Config* old = g_cfg;
+  g_cfg = c;
+  portEXIT_CRITICAL(&g_cfg_mux);
+  free(old);
 }
 
 void moonraker_loop() {
