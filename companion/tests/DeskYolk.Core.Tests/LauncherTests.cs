@@ -45,13 +45,41 @@ public class LauncherTests
     [Fact]
     public async Task Connect_SendsDisplayConfig()
     {
-        var (rig, _, _) = await StartAsync(new Config { Brightness = 150, IdleDimS = 60, MoonrakerUrl = "http://printer.lan:7125" });
+        var (rig, _, _) = await StartAsync(new Config { Brightness = 150, IdleDimS = 60 });
         await using var __ = rig;
         await Wait.Until(() => rig.Current.SentTypes().Contains("config"), "config");
         var c = rig.Current.LastSent("config");
         Assert.Equal(150, c.GetProperty("display").GetProperty("brightness").GetInt32());
         Assert.Equal(60, c.GetProperty("display").GetProperty("idle_dim_s").GetInt32());
-        Assert.Equal("http://printer.lan:7125", c.GetProperty("moonraker").GetProperty("url").GetString());
+        Assert.Equal(0, c.GetProperty("printers").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Connect_SendsPrinterList_KeysOnlyForKlipper()
+    {
+        var config = new Config
+        {
+            Printers =
+            [
+                new() { Kind = PrinterEntry.Bambu, Name = "P1S", Serial = "SER1", Url = "ignored", Key = "ignored" },
+                new() { Kind = PrinterEntry.Klipper, Name = "  A very long printer name, cut  ", Url = "http://voron.lan", Key = "k1" },
+                new() { Kind = PrinterEntry.Klipper, Name = "Sovol", Url = "http://sovol.lan" },
+            ],
+        };
+        var (rig, _, _) = await StartAsync(config);
+        await using var __ = rig;
+        await Wait.Until(() => rig.Current.SentTypes().Contains("config"), "config");
+        var c = rig.Current.LastSent("config");
+        var p = c.GetProperty("printers");
+        Assert.Equal(3, p.GetArrayLength());
+        Assert.Equal("bambu", p[0].GetProperty("kind").GetString());
+        Assert.False(p[0].TryGetProperty("url", out _));
+        Assert.False(p[0].TryGetProperty("key", out _));
+        Assert.Equal("A very long printer nam", p[1].GetProperty("name").GetString());
+        Assert.Equal("k1", p[1].GetProperty("key").GetString());
+        Assert.False(p[2].TryGetProperty("key", out _));
+        // Older boards read the first Klipper printer from "moonraker".
+        Assert.Equal("http://voron.lan", c.GetProperty("moonraker").GetProperty("url").GetString());
     }
 
     [Fact]
@@ -59,7 +87,7 @@ public class LauncherTests
     {
         var rig = await Rig.ConnectedAsync();
         await using var __ = rig;
-        var config = new Config { BambuSerial = "SER1", BambuRegion = "china" };
+        var config = new Config { BambuRegion = "china", Printers = [new() { Kind = PrinterEntry.Bambu, Name = "P1S", Serial = "SER1" }] };
         _ = new Engine(rig.Conn, new FakeStats(), new FakeMedia(), new FakeLauncher(), config, rig.Time).RunAsync(rig.Token);
         await Wait.Until(() => rig.Current.SentTypes().Contains("config"), "config");
         Assert.False(rig.Current.LastSent("config").TryGetProperty("bambu", out _));
@@ -70,13 +98,32 @@ public class LauncherTests
     {
         var rig = await Rig.ConnectedAsync();
         await using var __ = rig;
-        var bambu = new FakeBambu { Current = BambuStatus.NotSetUp with { Phase = BambuPhase.Idle } };
-        _ = new Engine(rig.Conn, new FakeStats(), new FakeMedia(), new FakeLauncher(), new Config(), rig.Time, bambu).RunAsync(rig.Token);
-        await Wait.Until(() => rig.Current.SentTypes().Contains("bambu"), "bambu");
-        Assert.Equal("idle", rig.Current.LastSent("bambu").GetProperty("phase").GetString());
-        bambu.Raise(BambuStatus.NotSetUp with { Phase = BambuPhase.Printing, Pct = 12 });
+        var bambu = new FakeBambu();
+        bambu.Statuses["SER1"] = BambuStatus.NotSetUp with { Phase = BambuPhase.Idle };
+        var config = new Config
+        {
+            Printers =
+            [
+                new() { Kind = PrinterEntry.Klipper, Name = "Voron", Url = "http://voron.lan" },
+                new() { Kind = PrinterEntry.Bambu, Name = "P1S", Serial = "SER1" },
+                new() { Kind = PrinterEntry.Bambu, Name = "A1", Serial = "" },
+            ],
+        };
+        _ = new Engine(rig.Conn, new FakeStats(), new FakeMedia(), new FakeLauncher(), config, rig.Time, bambu).RunAsync(rig.Token);
+        await Wait.Until(() => rig.Current.SentTypes().Count(t => t == "bambu") == 2, "bambu");
+        var sent = rig.Current.AllSent("bambu");
+        Assert.Equal(1, sent[0].GetProperty("slot").GetInt32());
+        Assert.Equal("idle", sent[0].GetProperty("phase").GetString());
+        Assert.Equal(2, sent[1].GetProperty("slot").GetInt32());
+        Assert.Equal("not_set_up", sent[1].GetProperty("phase").GetString());
+
+        bambu.Raise("SER1", BambuStatus.NotSetUp with { Phase = BambuPhase.Printing, Pct = 12 });
         await Wait.Until(() => rig.Current.LastSent("bambu").GetProperty("pct").GetInt32() == 12, "change");
         Assert.Equal("printing", rig.Current.LastSent("bambu").GetProperty("phase").GetString());
+        Assert.Equal(1, rig.Current.LastSent("bambu").GetProperty("slot").GetInt32());
+        bambu.Raise("OTHER", BambuStatus.NotSetUp with { Phase = BambuPhase.Printing });
+        await Task.Delay(30);
+        Assert.Equal(3, rig.Current.SentTypes().Count(t => t == "bambu"));
     }
 
     [Fact]
@@ -145,7 +192,8 @@ public class LauncherTests
 
 sealed class FakeBambu : DeskYolk.Core.Bambu.IBambuSource
 {
-    public BambuStatus Current { get; set; } = BambuStatus.NotSetUp;
-    public event Action<BambuStatus>? Changed;
-    public void Raise(BambuStatus s) { Current = s; Changed?.Invoke(s); }
+    public Dictionary<string, BambuStatus> Statuses { get; } = new();
+    public BambuStatus Status(string serial) => Statuses.GetValueOrDefault(serial, BambuStatus.NotSetUp);
+    public event Action<string, BambuStatus>? Changed;
+    public void Raise(string serial, BambuStatus s) { Statuses[serial] = s; Changed?.Invoke(serial, s); }
 }

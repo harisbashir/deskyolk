@@ -4,7 +4,7 @@
 #include <cstring>
 
 #include "format.h"
-#include "pages/sovol/sovol_view.h"
+#include "pages/klipper/klipper_view.h"
 #include "ui/theme.h"
 #include "ui/widgets/banner.h"
 
@@ -21,7 +21,7 @@ bool g_loading = false;
 void on_macro(lv_event_t* e) {
   const int i = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
   if (i < 0 || i >= g_count) return;
-  if (!sv_allowed(canCommand(moonraker_state().printer))) return;
+  if (!sv_allowed(canCommand(sv_state().printer))) return;
   sv_gcode(g_names[i]);
   char label[40], msg[64];
   macro_label(g_names[i], "", label, sizeof label);
@@ -63,7 +63,7 @@ void on_macros(const char* const* names, size_t n) {
 void request() {
   g_asked = lv_tick_get();
   g_loading = true;
-  moonraker_list_macros(on_macros);
+  sv_list_macros(on_macros);
 }
 
 void create(lv_obj_t* body) {
@@ -78,7 +78,7 @@ void create(lv_obj_t* body) {
   request();
 }
 
-void update(const SovolState& s) {
+void update(const KlipperState& s) {
   // Still loading after 10 s (offline at open, or the reply was lost): ask again once ready.
   if (g_grid && g_loading && canCommand(s.printer).ok && lv_tick_elaps(g_asked) > 10000) request();
 }
@@ -86,4 +86,4 @@ void update(const SovolState& s) {
 void destroy() { g_grid = g_status = nullptr; }
 }  // namespace
 
-const SovolTab kTabMacros{"Macros", create, update, destroy};
+const KlipperTab kTabMacros{"Macros", create, update, destroy};

@@ -19,6 +19,8 @@ void debug_command(const char*) {}
 #include "services/goal_timers.h"
 #include "services/moonraker.h"
 #include "services/pc_ctl.h"
+#include "services/printers.h"
+#include "services/settings.h"
 #include "ui/shell.h"
 #include "ui/timer_alert.h"
 
@@ -103,21 +105,44 @@ void demo(int mode) {
   m.volume = mode == 2 ? 100 : 42;
   bus_publish(Topic::Media, &m);
 
-  SovolState sv{};
-  sv.configured = true;
-  sv.printer.phase = mode == 1 ? PrintPhase::Printing : (mode == 2 ? PrintPhase::Paused : PrintPhase::Standby);
-  sv.printer.progress = mode == 2 ? 1.0f : 0.42f;
-  sv.printer.eta_s = mode == 2 ? 100 * 3600 : 41 * 60;
-  sv.printer.elapsed_s = 1800;
-  snprintf(sv.printer.filename, sizeof sv.printer.filename, "benchy.gcode");
-  bus_publish(Topic::Sovol, &sv);
+  // A RAM-only printer list (nothing saved, nothing connects) with demo states.
+  PrinterList& list = settings().printers;
+  list = PrinterList{};
+  const struct { PrinterKind kind; const char* name; } demo_printers[] = {
+      {PrinterKind::Klipper, "Sovol SV06"}, {PrinterKind::Bambu, "P1S"},
+      {PrinterKind::Klipper, "Voron 2.4"},  {PrinterKind::Klipper, "Ender 3"},
+  };
+  for (const auto& d : demo_printers) {
+    PrinterSlot& s = list.slots[list.count++];
+    s.kind = d.kind;
+    snprintf(s.name, sizeof s.name, "%s", d.name);
+  }
+  printers_publish(kAllPrinters);
+
+  PrinterState p{};
+  p.phase = mode == 1 ? PrintPhase::Printing : (mode == 2 ? PrintPhase::Paused : PrintPhase::Standby);
+  p.progress = mode == 2 ? 1.0f : 0.42f;
+  p.eta_s = mode == 2 ? 100 * 3600 : 41 * 60;
+  p.elapsed_s = 1800;
+  p.nozzle = 215.0f;
+  p.bed = 60.0f;
+  snprintf(p.filename, sizeof p.filename, "benchy.gcode");
+  moonraker_debug_set(0, p);
+  PrinterState idle{};
+  idle.phase = PrintPhase::Standby;
+  idle.nozzle = 24.0f;
+  idle.bed = 23.0f;
+  moonraker_debug_set(2, idle);
+  PrinterState off{};
+  off.phase = PrintPhase::Offline;
+  moonraker_debug_set(3, off);
 
   BambuState b{};
   b.phase = mode == 1 ? BambuPhase::Printing : (mode == 2 ? BambuPhase::Failed : BambuPhase::Idle);
   b.percent = mode == 1 ? 87 : 0;
   b.remaining_min = mode == 1 ? 12 : -1;
   b.token_expired = false;
-  bus_publish(Topic::Bambu, &b);
+  bambu_set(1, b);
   Serial.printf("DBG demo %d\n", mode);
 }
 

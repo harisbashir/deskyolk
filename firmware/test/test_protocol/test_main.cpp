@@ -131,11 +131,58 @@ void test_parse_config_partial() {
   TEST_ASSERT_EQUAL(MsgType::Config,
                     parse(R"({"t":"config","moonraker":{"url":"http://printer.local:7125"},"display":{"brightness":180}})"));
   const ConfigMsg& c = g_msg.config;
-  TEST_ASSERT_TRUE(c.has_moonraker);
-  TEST_ASSERT_EQUAL_STRING("http://printer.local:7125", c.moonraker_url);
+  // Old single-printer config: Klipper first, then the Bambu.
+  TEST_ASSERT_TRUE(c.has_printers);
+  TEST_ASSERT_EQUAL_UINT8(2, c.printers.count);
+  TEST_ASSERT_EQUAL(int(PrinterKind::Klipper), int(c.printers.slots[0].kind));
+  TEST_ASSERT_EQUAL_STRING("http://printer.local:7125", c.printers.slots[0].url);
+  TEST_ASSERT_EQUAL(int(PrinterKind::Bambu), int(c.printers.slots[1].kind));
   TEST_ASSERT_TRUE(c.has_brightness);
   TEST_ASSERT_EQUAL_UINT8(180, c.brightness);
   TEST_ASSERT_FALSE(c.has_idle_dim);
+
+  parse(R"({"t":"config","moonraker":{"url":""}})");
+  TEST_ASSERT_EQUAL_UINT8(1, g_msg.config.printers.count);
+  TEST_ASSERT_EQUAL(int(PrinterKind::Bambu), int(g_msg.config.printers.slots[0].kind));
+  parse(R"({"t":"config","display":{"brightness":10}})");
+  TEST_ASSERT_FALSE(g_msg.config.has_printers);
+}
+
+void test_parse_config_printers() {
+  TEST_ASSERT_EQUAL(MsgType::Config,
+                    parse(R"({"t":"config","moonraker":{"url":"http://old:7125"},"printers":[)"
+                          R"({"kind":"klipper","name":"SV06","url":"http://sv06.local","key":"k1"},)"
+                          R"({"kind":"laser","name":"Unknown"},)"
+                          R"({"kind":"bambu","name":"A1 mini","serial":"ignored"},)"
+                          R"({"kind":"octoprint","name":"Ender","url":"http://ender"}]})"));
+  const PrinterList& l = g_msg.config.printers;
+  TEST_ASSERT_TRUE(g_msg.config.has_printers);
+  TEST_ASSERT_EQUAL_UINT8(3, l.count);  // the unknown kind is skipped; "printers" wins over "moonraker"
+  TEST_ASSERT_EQUAL(int(PrinterKind::Klipper), int(l.slots[0].kind));
+  TEST_ASSERT_EQUAL_STRING("SV06", l.slots[0].name);
+  TEST_ASSERT_EQUAL_STRING("http://sv06.local", l.slots[0].url);
+  TEST_ASSERT_EQUAL_STRING("k1", l.slots[0].key);
+  TEST_ASSERT_EQUAL(int(PrinterKind::Bambu), int(l.slots[1].kind));
+  TEST_ASSERT_EQUAL_STRING("A1 mini", l.slots[1].name);
+  TEST_ASSERT_EQUAL_STRING("", l.slots[1].url);
+  TEST_ASSERT_EQUAL(int(PrinterKind::OctoPrint), int(l.slots[2].kind));
+
+  // At most six; an empty list clears them all.
+  parse(R"({"t":"config","printers":[{"kind":"bambu"},{"kind":"bambu"},{"kind":"bambu"},)"
+        R"({"kind":"bambu"},{"kind":"bambu"},{"kind":"bambu"},{"kind":"bambu"}]})");
+  TEST_ASSERT_EQUAL_UINT8(kMaxPrinters, g_msg.config.printers.count);
+  parse(R"({"t":"config","printers":[]})");
+  TEST_ASSERT_TRUE(g_msg.config.has_printers);
+  TEST_ASSERT_EQUAL_UINT8(0, g_msg.config.printers.count);
+}
+
+void test_parse_bambu_slot() {
+  parse(R"({"t":"bambu","phase":"idle"})");
+  TEST_ASSERT_EQUAL_INT8(-1, g_msg.slot);
+  parse(R"({"t":"bambu","slot":3,"phase":"idle"})");
+  TEST_ASSERT_EQUAL_INT8(3, g_msg.slot);
+  parse(R"({"t":"bambu","slot":6,"phase":"idle"})");
+  TEST_ASSERT_EQUAL_INT8(-2, g_msg.slot);
 }
 
 void test_parse_bambu_full() {
@@ -314,6 +361,8 @@ int main(int, char**) {
   RUN_TEST(test_parse_newer_hello_flagged);
   RUN_TEST(test_parse_auth_and_pair_confirm);
   RUN_TEST(test_parse_config_partial);
+  RUN_TEST(test_parse_config_printers);
+  RUN_TEST(test_parse_bambu_slot);
   RUN_TEST(test_parse_ota_begin);
   RUN_TEST(test_write_cmd_launch_slot);
   RUN_TEST(test_frame_header);

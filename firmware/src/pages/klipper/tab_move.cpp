@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <cstring>
 
-#include "pages/sovol/sovol_view.h"
+#include "pages/klipper/klipper_view.h"
 #include "ui/theme.h"
 #include "ui/widgets/confirm_sheet.h"
 
@@ -27,7 +27,7 @@ void dim(lv_obj_t* o, bool on) {
 }
 
 void send_home(const char* axes) {
-  if (!sv_allowed(canJog(moonraker_state().printer))) return;
+  if (!sv_allowed(canJog(sv_state().printer))) return;
   char g[16];
   snprintf(g, sizeof g, axes[0] ? "G28 %s" : "G28", axes);
   sv_gcode(g);
@@ -45,7 +45,7 @@ bool homed(const PrinterState& p, char axis) {
 }
 
 void on_jog(lv_event_t* e) {
-  const PrinterState& p = moonraker_state().printer;
+  const PrinterState& p = sv_state().printer;
   if (!sv_allowed(canJog(p))) return;
   const auto j = static_cast<Jog>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
   const char axis = j <= XPlus ? 'X' : j <= YPlus ? 'Y' : 'Z';
@@ -71,12 +71,12 @@ void on_jog(lv_event_t* e) {
 }
 
 void on_extrude(lv_event_t* e) {
-  if (!sv_allowed(canExtrude(moonraker_state().printer))) return;
+  if (!sv_allowed(canExtrude(sv_state().printer))) return;
   sv_gcode(lv_event_get_user_data(e) ? "M83\nG1 E10 F300" : "M83\nG1 E-10 F300");
 }
 
 void on_motors_off(lv_event_t*) {
-  if (sv_allowed(canJog(moonraker_state().printer))) sv_gcode("M84");
+  if (sv_allowed(canJog(sv_state().printer))) sv_gcode("M84");
 }
 
 void style_steps() {
@@ -171,7 +171,7 @@ void create(lv_obj_t* body) {
   lv_obj_set_width(off, LV_PCT(100));
 }
 
-void update(const SovolState& s) {
+void update(const KlipperState& s) {
   if (!g_reason) return;
   const Verdict jog = canJog(s.printer);
   const Verdict ext = canExtrude(s.printer);
@@ -194,4 +194,4 @@ void destroy() {
 }
 }  // namespace
 
-const SovolTab kTabMove{"Move", create, update, destroy};
+const KlipperTab kTabMove{"Move", create, update, destroy};

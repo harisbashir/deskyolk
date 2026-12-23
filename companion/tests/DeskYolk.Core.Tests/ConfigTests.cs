@@ -45,9 +45,12 @@ public sealed class ConfigTests : IDisposable
         var c = new Config
         {
             ManualAddress = "192.0.2.10",
-            MoonrakerUrl = "http://printer.lan:7125",
             BambuRegion = "china",
-            BambuSerial = "01P00A000000000",
+            Printers =
+            [
+                new() { Kind = PrinterEntry.Klipper, Name = "Voron", Url = "http://printer.lan:7125" },
+                new() { Kind = PrinterEntry.Bambu, Name = "P1S", Serial = "01P00A000000000" },
+            ],
             Brightness = 120,
             IdleDimS = 0,
         };
@@ -57,9 +60,11 @@ public sealed class ConfigTests : IDisposable
         c.Save(path);
         var back = Config.Load(path);
         Assert.Equal(c.ManualAddress, back.ManualAddress);
-        Assert.Equal(c.MoonrakerUrl, back.MoonrakerUrl);
         Assert.Equal("china", back.BambuRegion);
-        Assert.Equal(c.BambuSerial, back.BambuSerial);
+        Assert.Equal(2, back.Printers.Count);
+        Assert.Equal(c.Printers[0].Id, back.Printers[0].Id);
+        Assert.Equal(("klipper", "Voron", "http://printer.lan:7125"), (back.Printers[0].Kind, back.Printers[0].Name, back.Printers[0].Url));
+        Assert.Equal(("bambu", "P1S", "01P00A000000000"), (back.Printers[1].Kind, back.Printers[1].Name, back.Printers[1].Serial));
         Assert.Equal(120, back.Brightness);
         Assert.Equal(0, back.IdleDimS);
         Assert.Equal(c.Apps, back.Apps);
@@ -68,13 +73,45 @@ public sealed class ConfigTests : IDisposable
     [Fact]
     public void Config_NoSecretsInJson()
     {
-        var c = new Config { MoonrakerKey = "moonraker-secret-key" };
+        var c = new Config { Printers = [new() { Kind = PrinterEntry.Klipper, Name = "V", Url = "http://v", Key = "moonraker-secret-key" }] };
         var path = PathIn("config.json");
         c.Save(path);
         var json = File.ReadAllText(path);
         Assert.DoesNotContain("moonraker-secret-key", json);
         Assert.DoesNotContain("token", json, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("password", json, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void LegacyPrinters_MoveIntoTheList()
+    {
+        File.WriteAllText(PathIn("config.json"),
+            """{"MoonrakerUrl":"http://sovol.lan:7125","BambuSerial":"SER1","BambuRegion":"china"}""");
+        var c = Config.Load(PathIn("config.json"));
+        Assert.Equal(2, c.Printers.Count);
+        Assert.Equal(("klipper", "http://sovol.lan:7125"), (c.Printers[0].Kind, c.Printers[0].Url));
+        Assert.Equal(("bambu", "SER1"), (c.Printers[1].Kind, c.Printers[1].Serial));
+        Assert.Null(c.MoonrakerUrl);
+        Assert.True(c.Migrated);
+        c.Save(PathIn("config.json"));
+        var json = File.ReadAllText(PathIn("config.json"));
+        Assert.DoesNotContain("MoonrakerUrl", json);
+        Assert.DoesNotContain("BambuSerial", json);
+        var again = Config.Load(PathIn("config.json"));
+        Assert.Equal(2, again.Printers.Count);
+        Assert.Equal(c.Printers[0].Id, again.Printers[0].Id);
+        Assert.False(again.Migrated);
+    }
+
+    [Fact]
+    public void Printers_CappedAtSix_AndBlankKindsDropped()
+    {
+        var list = string.Join(",", Enumerable.Range(0, 8).Select(i => $$"""{"Kind":"klipper","Name":"P{{i}}"}"""));
+        File.WriteAllText(PathIn("config.json"), $$"""{"Printers":[{"Kind":""},{{list}}]}""");
+        var c = Config.Load(PathIn("config.json"));
+        Assert.Equal(6, c.Printers.Count);
+        Assert.Equal("P0", c.Printers[0].Name);
+        Assert.All(c.Printers, p => Assert.NotEqual(Guid.Empty, p.Id));
     }
 
     [Fact]

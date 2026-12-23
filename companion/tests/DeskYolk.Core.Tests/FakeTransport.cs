@@ -61,6 +61,13 @@ sealed class FakeTransport : ITransport
                 .Last(e => e.GetProperty("t").GetString() == type);
     }
 
+    public List<JsonElement> AllSent(string type)
+    {
+        lock (SentText)
+            return SentText.Select(s => JsonDocument.Parse(s).RootElement)
+                .Where(e => e.GetProperty("t").GetString() == type).ToList();
+    }
+
     public ValueTask DisposeAsync()
     {
         Disposed = true;

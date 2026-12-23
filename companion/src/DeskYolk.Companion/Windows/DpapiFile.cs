@@ -45,17 +45,16 @@ public sealed class DpapiKeyStore : IKeyStore
     public void Clear() => _file.Delete();
 }
 
-/// <summary>The Moonraker API key, kept out of config.json.</summary>
+/// <summary>The Klipper printers' Moonraker API keys, kept out of config.json.</summary>
 public sealed class SecretStore
 {
     readonly DpapiFile _file = new("secrets.bin", "Secrets.v1");
-    public string? MoonrakerKey
+
+    public void Load(IList<PrinterEntry> printers) => PrinterSecrets.Apply(_file.Read(), printers);
+
+    public void Save(IEnumerable<PrinterEntry> printers)
     {
-        get => _file.Read() is { } b ? Encoding.UTF8.GetString(b) : null;
-        set
-        {
-            if (string.IsNullOrEmpty(value)) _file.Delete();
-            else _file.Write(Encoding.UTF8.GetBytes(value));
-        }
+        if (PrinterSecrets.Encode(printers) is { } b) _file.Write(b);
+        else _file.Delete();
     }
 }

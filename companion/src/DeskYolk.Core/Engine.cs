@@ -137,12 +137,44 @@ public sealed class Engine
     {
         await SettingsChangedAsync().ConfigureAwait(false);
         await SendMediaAsync(fresh: true).ConfigureAwait(false);
-        if (_bambu is not null) OnBambu(_bambu.Current);
     }
 
-    void OnBambu(BambuStatus s)
+    /// <summary>Every Bambu slot's status, after the printer list so the board knows the slots.</summary>
+    async Task SendBambuAsync()
     {
-        if (_conn.Status == ConnectionStatus.Connected) _ = SendQuietlyAsync(s);
+        var printers = BoardPrinters();
+        for (int i = 0; i < printers.Count; i++)
+        {
+            if (printers[i].Entry.Kind != PrinterEntry.Bambu) continue;
+            var serial = printers[i].Entry.Serial;
+            var st = _bambu is not null && !string.IsNullOrEmpty(serial) ? _bambu.Status(serial) : BambuStatus.NotSetUp;
+            await _conn.SendAsync(st with { Slot = i }).ConfigureAwait(false);
+        }
+    }
+
+    void OnBambu(string serial, BambuStatus s)
+    {
+        if (_conn.Status != ConnectionStatus.Connected) return;
+        var printers = BoardPrinters();
+        for (int i = 0; i < printers.Count; i++)
+            if (printers[i].Entry.Kind == PrinterEntry.Bambu && printers[i].Entry.Serial == serial)
+                _ = SendQuietlyAsync(s with { Slot = i });
+    }
+
+    /// <summary>The printers as the board's slots, in order.</summary>
+    List<(PrinterEntry Entry, BoardPrinter Board)> BoardPrinters() =>
+        _config.Printers.Take(Config.MaxPrinters)
+            .Select(p => (p, new BoardPrinter(p.Kind, Trim(p.Name, Config.MaxPrinterName),
+                p.Kind == PrinterEntry.Klipper ? p.Url : null, p.Kind == PrinterEntry.Klipper ? p.Key : null)))
+            .ToList();
+
+    /// <summary>At most <paramref name="max"/> UTF-8 bytes, cut on a character boundary.</summary>
+    static string Trim(string s, int max)
+    {
+        s = s.Trim();
+        while (System.Text.Encoding.UTF8.GetByteCount(s) > max)
+            s = s[..^(s.Length > 1 && char.IsLowSurrogate(s[^1]) ? 2 : 1)];
+        return s;
     }
 
     async Task SendQuietlyAsync(object msg)
@@ -157,8 +189,9 @@ public sealed class Engine
         try
         {
             await SendAppsAsync().ConfigureAwait(false);
-            await _conn.SendAsync(new BoardConfig(_config.MoonrakerUrl, _config.MoonrakerKey,
+            await _conn.SendAsync(new BoardConfig(BoardPrinters().Select(p => p.Board).ToList(),
                 _config.Brightness, _config.IdleDimS)).ConfigureAwait(false);
+            await SendBambuAsync().ConfigureAwait(false);
             await _conn.SendAsync(Env()).ConfigureAwait(false);
             if (PcCtl() is { } pc) await _conn.SendAsync(pc).ConfigureAwait(false);
         }

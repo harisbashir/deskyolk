@@ -131,11 +131,24 @@ public static class Codec
     static void WriteConfig(Utf8JsonWriter w, BoardConfig c)
     {
         w.WriteString("t", "config");
-        if (c.MoonrakerUrl is not null || c.MoonrakerKey is not null)
+        if (c.Printers is { } printers)
         {
+            w.WriteStartArray("printers");
+            foreach (var p in printers.Take(6))
+            {
+                w.WriteStartObject();
+                w.WriteString("kind", p.Kind);
+                w.WriteString("name", p.Name);
+                if (!string.IsNullOrEmpty(p.Url)) w.WriteString("url", p.Url);
+                if (!string.IsNullOrEmpty(p.Key)) w.WriteString("key", p.Key);
+                w.WriteEndObject();
+            }
+            w.WriteEndArray();
+            // Boards before 0.4 read only this: their one Klipper printer.
+            var first = printers.FirstOrDefault(p => p.Kind == "klipper");
             w.WriteStartObject("moonraker");
-            w.WriteString("url", c.MoonrakerUrl ?? "");
-            w.WriteString("key", c.MoonrakerKey ?? "");
+            w.WriteString("url", first?.Url ?? "");
+            w.WriteString("key", first?.Key ?? "");
             w.WriteEndObject();
         }
         if (c.Brightness is not null || c.IdleDimS is not null)
@@ -150,6 +163,7 @@ public static class Codec
     static void WriteBambu(Utf8JsonWriter w, BambuStatus b)
     {
         w.WriteString("t", "bambu");
+        if (b.Slot is { } slot) w.WriteNumber("slot", slot);
         w.WriteString("phase", b.Phase switch
         {
             BambuPhase.NotSetUp => "not_set_up",

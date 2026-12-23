@@ -14,7 +14,7 @@ public sealed class MqttNetBambu : IBambuMqtt
     {
         _client.ApplicationMessageReceivedAsync += e =>
         {
-            Message?.Invoke(e.ApplicationMessage.ConvertPayloadToString() ?? "");
+            Message?.Invoke(e.ApplicationMessage.Topic ?? "", e.ApplicationMessage.ConvertPayloadToString() ?? "");
             return Task.CompletedTask;
         };
         _client.DisconnectedAsync += e =>
@@ -24,7 +24,7 @@ public sealed class MqttNetBambu : IBambuMqtt
         };
     }
 
-    public event Action<string>? Message;
+    public event Action<string, string>? Message;
     public event Action? Disconnected;
 
     public async Task<MqttConnectResult> ConnectAsync(string host, string username, string password, CancellationToken ct)

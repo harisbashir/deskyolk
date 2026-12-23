@@ -4,6 +4,7 @@
 
 #include "bus.h"
 #include "page_registry.h"
+#include "printer_slot.h"
 #include "stale.h"
 
 namespace {
@@ -26,11 +27,11 @@ void setUp() {
 void tearDown() {}
 
 void test_bus_delivers_to_all_subscribers() {
-  bus_subscribe(Topic::Sovol, count_cb, reinterpret_cast<void*>(0));
-  bus_subscribe(Topic::Sovol, count_cb, reinterpret_cast<void*>(1));
-  bus_subscribe(Topic::Bambu, count_cb, reinterpret_cast<void*>(2));
+  bus_subscribe(Topic::Printer, count_cb, reinterpret_cast<void*>(0));
+  bus_subscribe(Topic::Printer, count_cb, reinterpret_cast<void*>(1));
+  bus_subscribe(Topic::Link, count_cb, reinterpret_cast<void*>(2));
   int v = 3;
-  bus_publish(Topic::Sovol, &v);
+  bus_publish(Topic::Printer, &v);
   TEST_ASSERT_EQUAL(3, g_hits[0]);
   TEST_ASSERT_EQUAL(3, g_hits[1]);
   TEST_ASSERT_EQUAL(0, g_hits[2]);
@@ -75,6 +76,36 @@ void test_stale_handles_millis_wrap() {
   TEST_ASSERT_FALSE(t.stale(0x00000100u));
 }
 
+void test_printers_by_relevance_active_first_in_user_order() {
+  using A = PrinterActivity;
+  const A act[] = {A::None, A::Paused, A::None, A::Printing, A::Error, A::None};
+  uint8_t out[6];
+  TEST_ASSERT_EQUAL(6, printers_by_relevance(act, 6, out));
+  const uint8_t want[] = {1, 3, 4, 0, 2, 5};
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(want, out, 6);
+}
+
+void test_printers_pill_prefers_printing_then_paused_then_error() {
+  using A = PrinterActivity;
+  const A a[] = {A::Error, A::Paused, A::Printing, A::Printing};
+  TEST_ASSERT_EQUAL(2, printers_pill_slot(a, 4));
+  const A b[] = {A::Error, A::None, A::Paused};
+  TEST_ASSERT_EQUAL(2, printers_pill_slot(b, 3));
+  const A c[] = {A::None, A::Error};
+  TEST_ASSERT_EQUAL(1, printers_pill_slot(c, 2));
+  const A d[] = {A::None};
+  TEST_ASSERT_EQUAL(-1, printers_pill_slot(d, 1));
+  TEST_ASSERT_EQUAL(-1, printers_pill_slot(d, 0));
+}
+
+void test_printer_kind_names() {
+  TEST_ASSERT_EQUAL(int(PrinterKind::Klipper), int(printer_kind("klipper")));
+  TEST_ASSERT_EQUAL(int(PrinterKind::Bambu), int(printer_kind("bambu")));
+  TEST_ASSERT_EQUAL(int(PrinterKind::OctoPrint), int(printer_kind("octoprint")));
+  TEST_ASSERT_EQUAL(int(PrinterKind::None), int(printer_kind("Klipper")));
+  TEST_ASSERT_EQUAL(int(PrinterKind::None), int(printer_kind(nullptr)));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_bus_delivers_to_all_subscribers);
@@ -83,5 +114,8 @@ int main() {
   RUN_TEST(test_stale_before_first_touch_is_stale);
   RUN_TEST(test_stale_after_timeout);
   RUN_TEST(test_stale_handles_millis_wrap);
+  RUN_TEST(test_printers_by_relevance_active_first_in_user_order);
+  RUN_TEST(test_printers_pill_prefers_printing_then_paused_then_error);
+  RUN_TEST(test_printer_kind_names);
   return UNITY_END();
 }

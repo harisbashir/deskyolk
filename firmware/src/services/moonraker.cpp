@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cstring>
 
-#include "bus.h"
+#include "services/printers.h"
 #include "services/settings.h"
 
 namespace {
@@ -37,39 +37,62 @@ constexpr size_t kMacroLen = 32;
 enum class Ev : uint8_t { Status, Offline, Banner, Files, Macros };
 struct Event {
   Ev kind;
-  void* data;  // malloc'd; freed on the UI side
+  uint8_t slot;
+  uint32_t gen;  // the slot's printer when posted; the UI drops events from an older one
+  void* data;    // malloc'd; freed on the UI side
   size_t count;
 };
 
 // ---- UI → task ---------------------------------------------------------------
 
+// Calls and macro lists go out on their own task (g_calls), so an emergency stop
+// never waits behind another printer's connect attempt or an HTTP download.
+// File lists and object names are HTTP and block: they run on the socket task (g_fetches).
 enum class Cmd : uint8_t { Call, Files, Macros, Objects };
 struct Command {
   Cmd kind;
+  uint8_t slot;
+  uint32_t gen;  // the slot's printer when queued; dropped if the slot holds another one now
   char method[40];
   char* params;  // malloc'd JSON or nullptr
 };
 
+// One address per slot; an empty url means the slot isn't a Klipper printer.
 struct Config {
-  char url[96];
-  char key[64];
+  char url[kMaxPrinters][96];
+  char key[kMaxPrinters][64];
+  uint32_t gen[kMaxPrinters];
 };
 
 QueueHandle_t g_events = nullptr;
-QueueHandle_t g_cmds = nullptr;
+QueueHandle_t g_calls = nullptr;
+QueueHandle_t g_fetches = nullptr;
 QueueHandle_t g_cfg = nullptr;
-volatile bool g_connected = false;
+volatile bool g_connected[kMaxPrinters] = {};
 
 // ---- UI-side state -----------------------------------------------------------
 
-SovolState g_state;
-void (*g_files_cb)(const FileEntry*, size_t) = nullptr;
-void (*g_macros_cb)(const char* const*, size_t) = nullptr;
-char g_last_filename[sizeof(PrinterState::filename)] = {};
+struct UiSlot {
+  KlipperState state;
+  void (*files_cb)(const FileEntry*, size_t);
+  void (*macros_cb)(const char* const*, size_t);
+  char last_filename[sizeof(PrinterState::filename)];
+  uint32_t gen;  // g_gen when this state was started
+};
+// Heap, and only for slots that are Klipper printers with an address: six
+// static states (~9 KB) don't fit in the ESP32's static DRAM.
+UiSlot* g_ui[kMaxPrinters] = {};
+KlipperState g_blank{};  // what an unconfigured slot reads as
+// Which printer each slot holds: bumps when the slot's address changes or it stops
+// being a Klipper printer. Events and commands carry it, so nothing meant for the
+// printer that used to be in a slot reaches the one there now.
+uint32_t g_gen[kMaxPrinters] = {};
+uint32_t g_url_hash[kMaxPrinters] = {};
 
-void post(Ev kind, void* data, size_t count) {
-  Event ev{kind, data, count};
-  if (xQueueSend(g_events, &ev, 0) != pdTRUE) free(data);
+uint32_t hash(const char* s) {
+  uint32_t h = 2166136261u;  // FNV-1a
+  for (; *s; ++s) h = (h ^ uint8_t(*s)) * 16777619u;
+  return h;
 }
 
 char* dup(const char* s, size_t len) {
@@ -79,12 +102,6 @@ char* dup(const char* s, size_t len) {
   p[len] = '\0';
   return p;
 }
-
-void post_text(Ev kind, const char* s, size_t len) {
-  if (char* p = dup(s, len)) post(kind, p, len);
-}
-
-void post_text(Ev kind, const char* s) { post_text(kind, s, strlen(s)); }
 
 // ---- task side ---------------------------------------------------------------
 
@@ -96,22 +113,42 @@ struct PendingCall {
   char method[40] = {};
 };
 
-WebSocketsClient* g_ws = nullptr;
-Config g_conf{};
-MoonrakerUrl g_url{};
-bool g_have_url = false;
-PendingCall g_pending[kMaxPending];
-uint32_t g_next_id = 1;
-bool g_subscribed = false;
-uint32_t g_subscribe_at = 0;
-uint32_t g_down_since = 0;
-bool g_offline_posted = false;
+// Two tasks touch a Conn: the socket task (connect, loop, subscribe, HTTP) and the
+// call task (send). `lock` guards ws, pending and next_id; the socket task holds it
+// while it services this one socket, never while it works on another.
+struct Conn {
+  SemaphoreHandle_t lock = nullptr;
+  uint32_t gen = 0;  // written only by the socket task, under lock
+  uint32_t next_id = 1;
+  WebSocketsClient* ws = nullptr;
+  char url[96] = {};
+  char key[64] = {};
+  MoonrakerUrl addr{};
+  bool have_url = false;
+  PendingCall pending[kMaxPending];
+  bool subscribed = false;
+  uint32_t subscribe_at = 0;
+  uint32_t down_since = 0;
+  bool offline_posted = false;
+};
+Conn* g_conns = nullptr;  // [kMaxPrinters], on the heap (see g_ui)
 
-PendingCall* add_pending(Pending kind, const char* method, uint32_t timeout) {
-  for (auto& p : g_pending) {
+void post(uint8_t slot, Ev kind, void* data, size_t count) {
+  Event ev{kind, slot, g_conns[slot].gen, data, count};
+  if (xQueueSend(g_events, &ev, 0) != pdTRUE) free(data);
+}
+
+void post_text(uint8_t slot, Ev kind, const char* s, size_t len) {
+  if (char* p = dup(s, len)) post(slot, kind, p, len);
+}
+
+void post_text(uint8_t slot, Ev kind, const char* s) { post_text(slot, kind, s, strlen(s)); }
+
+PendingCall* add_pending(Conn& c, Pending kind, const char* method, uint32_t timeout) {
+  for (auto& p : c.pending) {
     if (p.kind == Pending::None) {
       p.kind = kind;
-      p.id = g_next_id++;
+      p.id = c.next_id++;
       p.deadline = millis() + timeout;
       strlcpy(p.method, method, sizeof p.method);
       return &p;
@@ -120,8 +157,10 @@ PendingCall* add_pending(Pending kind, const char* method, uint32_t timeout) {
   return nullptr;
 }
 
-bool send_rpc(Pending kind, const char* method, const char* params, uint32_t timeout) {
-  PendingCall* p = add_pending(kind, method, timeout);
+// Caller holds c.lock.
+bool send_rpc(Conn& c, Pending kind, const char* method, const char* params, uint32_t timeout) {
+  if (!c.ws) return false;
+  PendingCall* p = add_pending(c, kind, method, timeout);
   if (!p) return false;
   String msg;
   msg.reserve(64 + strlen(method) + (params ? strlen(params) : 0));
@@ -135,32 +174,32 @@ bool send_rpc(Pending kind, const char* method, const char* params, uint32_t tim
   msg += R"(,"id":)";
   msg += p->id;
   msg += '}';
-  if (!g_ws->sendTXT(msg)) {
+  if (!c.ws->sendTXT(msg)) {
     p->kind = Pending::None;
     return false;
   }
   return true;
 }
 
-void subscribe() {
-  g_subscribe_at = millis() + kResubscribeMs;  // retry unless the result arrives
-  send_rpc(Pending::Subscribe, "printer.objects.subscribe", kSubscribe, kCallTimeoutMs);
+void subscribe(Conn& c) {
+  c.subscribe_at = millis() + kResubscribeMs;  // retry unless the result arrives
+  send_rpc(c, Pending::Subscribe, "printer.objects.subscribe", kSubscribe, kCallTimeoutMs);
 }
 
-void post_klippy_not_ready(const char* why) {
+void post_klippy_not_ready(uint8_t slot, const char* why) {
   char buf[192];
   JsonDocument d;
   d[0]["webhooks"]["state"] = "startup";
   d[0]["webhooks"]["state_message"] = why;
   d[1] = 0;
   size_t n = serializeJson(d, buf, sizeof buf);
-  post_text(Ev::Status, buf, n);
+  post_text(slot, Ev::Status, buf, n);
 }
 
-void banner(const char* method, const char* message) {
+void banner(uint8_t slot, const char* method, const char* message) {
   char buf[96];
   snprintf(buf, sizeof buf, "%s", message && *message ? message : method);
-  post_text(Ev::Banner, buf);
+  post_text(slot, Ev::Banner, buf);
 }
 
 // Text after `"key":` in a JSON-RPC message; ArduinoJson stops at the end of
@@ -173,7 +212,7 @@ const char* after_key(const char* msg, size_t len, const char* key, size_t& rest
   return p;
 }
 
-void handle_macros(const char* msg, size_t len) {
+void handle_macros(uint8_t slot, const char* msg, size_t len) {
   JsonDocument filter;
   filter["result"]["objects"] = true;
   JsonDocument doc;
@@ -188,10 +227,12 @@ void handle_macros(const char* msg, size_t len) {
     if (n >= kMaxMacros) break;
     strlcpy(names[n++], name, kMacroLen);
   }
-  post(Ev::Macros, names, n);
+  post(slot, Ev::Macros, names, n);
 }
 
-void handle_response(const char* msg, size_t len) {
+// The handlers below run inside a socket's loop() on the socket task, with its lock held.
+void handle_response(uint8_t slot, const char* msg, size_t len) {
+  Conn& c = g_conns[slot];
   JsonDocument filter;
   filter["id"] = true;
   filter["error"]["message"] = true;
@@ -199,7 +240,7 @@ void handle_response(const char* msg, size_t len) {
   if (deserializeJson(doc, msg, len, DeserializationOption::Filter(filter))) return;
   uint32_t id = doc["id"] | 0u;
   PendingCall* call = nullptr;
-  for (auto& p : g_pending)
+  for (auto& p : c.pending)
     if (p.kind != Pending::None && p.id == id) call = &p;
   if (!call) return;
   const Pending kind = call->kind;
@@ -210,77 +251,81 @@ void handle_response(const char* msg, size_t len) {
   switch (kind) {
     case Pending::Subscribe:
       if (failed) {
-        post_klippy_not_ready(err ? err : "Klipper not ready");
-        return;  // retried at g_subscribe_at
+        post_klippy_not_ready(slot, err ? err : "Klipper not ready");
+        return;  // retried at subscribe_at
       } else {
         size_t rest;
-        if (const char* r = after_key(msg, len, "\"result\":", rest)) post_text(Ev::Status, r, rest);
-        g_subscribed = true;
+        if (const char* r = after_key(msg, len, "\"result\":", rest)) post_text(slot, Ev::Status, r, rest);
+        c.subscribed = true;
       }
       return;
     case Pending::Call:
-      if (failed) banner(call->method, err);
+      if (failed) banner(slot, call->method, err);
       return;
     case Pending::Macros:
-      if (!failed) handle_macros(msg, len);
+      if (!failed) handle_macros(slot, msg, len);
       return;
     case Pending::None: return;
   }
 }
 
-void handle_text(const char* msg, size_t len) {
+void handle_text(uint8_t slot, const char* msg, size_t len) {
+  Conn& c = g_conns[slot];
   static const char kMethod[] = "\"method\":\"";
   size_t rest;
   if (const char* m = after_key(msg, len, kMethod, rest)) {
     if (rest >= 20 && !strncmp(m, "notify_status_update", 20)) {
       size_t prest;
-      if (const char* p = after_key(msg, len, "\"params\":", prest)) post_text(Ev::Status, p, prest);
+      if (const char* p = after_key(msg, len, "\"params\":", prest)) post_text(slot, Ev::Status, p, prest);
     } else if (rest >= 19 && !strncmp(m, "notify_klippy_ready", 19)) {
-      subscribe();
+      subscribe(c);
     } else if (rest >= 26 && !strncmp(m, "notify_klippy_disconnected", 26)) {
-      g_subscribed = false;
-      post_klippy_not_ready("Klipper disconnected");
-      g_subscribe_at = millis() + kResubscribeMs;
+      c.subscribed = false;
+      post_klippy_not_ready(slot, "Klipper disconnected");
+      c.subscribe_at = millis() + kResubscribeMs;
     } else if (rest >= 22 && !strncmp(m, "notify_klippy_shutdown", 22)) {
       // webhooks.state arrives through the subscription.
     }
     return;
   }
-  if (memmem(msg, len, "\"id\":", 5)) handle_response(msg, len);
+  if (memmem(msg, len, "\"id\":", 5)) handle_response(slot, msg, len);
 }
 
-void on_ws(WStype_t type, uint8_t* payload, size_t len) {
+// Runs inside the socket's own loop() or send, with its lock held.
+void on_ws(uint8_t slot, WStype_t type, uint8_t* payload, size_t len) {
+  Conn& c = g_conns[slot];
   switch (type) {
     case WStype_CONNECTED:
-      g_connected = true;
-      g_subscribed = false;
-      g_offline_posted = false;
-      subscribe();
+      g_connected[slot] = true;
+      c.subscribed = false;
+      c.offline_posted = false;
+      subscribe(c);
       break;
     case WStype_DISCONNECTED:
-      if (g_connected) g_down_since = millis();
-      g_connected = false;
-      g_subscribed = false;
-      for (auto& p : g_pending) p.kind = Pending::None;
+      if (g_connected[slot]) c.down_since = millis();
+      g_connected[slot] = false;
+      c.subscribed = false;
+      for (auto& p : c.pending) p.kind = Pending::None;
       break;
-    case WStype_TEXT: handle_text(reinterpret_cast<const char*>(payload), len); break;
+    case WStype_TEXT: handle_text(slot, reinterpret_cast<const char*>(payload), len); break;
     default: break;
   }
 }
 
-String base_url() {
+String base_url(const Conn& c) {
   String s = "http://";
-  s += g_url.host;
+  s += c.addr.host;
   s += ':';
-  s += g_url.port;
+  s += c.addr.port;
   return s;
 }
 
-bool http_get(HTTPClient& http, const String& path) {
+// Socket task only, which is the only writer of url, key and addr: no lock needed to read them.
+bool http_get(const Conn& c, HTTPClient& http, const String& path) {
   http.setTimeout(kCallTimeoutMs);
   http.useHTTP10(true);  // no chunked encoding: lets us stream-parse
-  if (!http.begin(base_url() + path)) return false;
-  if (g_conf.key[0]) http.addHeader("X-Api-Key", g_conf.key);
+  if (!http.begin(base_url(c) + path)) return false;
+  if (c.key[0]) http.addHeader("X-Api-Key", c.key);
   if (http.GET() != 200) {
     http.end();
     return false;
@@ -288,10 +333,10 @@ bool http_get(HTTPClient& http, const String& path) {
   return true;
 }
 
-void fetch_files() {
+void fetch_files(uint8_t slot) {
   HTTPClient http;
-  if (!http_get(http, "/server/files/list?root=gcodes")) {
-    banner("files", "Couldn't load the file list");
+  if (!http_get(g_conns[slot], http, "/server/files/list?root=gcodes")) {
+    banner(slot, "files", "Couldn't load the file list");
     return;
   }
   JsonDocument filter;
@@ -301,7 +346,7 @@ void fetch_files() {
   DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
   http.end();
   if (e) {
-    banner("files", "Couldn't read the file list");
+    banner(slot, "files", "Couldn't read the file list");
     return;
   }
   auto* files = static_cast<FileEntry*>(calloc(kMaxFiles, sizeof(FileEntry)));
@@ -323,12 +368,12 @@ void fetch_files() {
     }
   }
   std::sort(files, files + n, [](const FileEntry& a, const FileEntry& b) { return a.modified > b.modified; });
-  post(Ev::Files, files, n);
+  post(slot, Ev::Files, files, n);
 }
 
-void fetch_objects() {
+void fetch_objects(uint8_t slot) {
   HTTPClient http;
-  if (!http_get(http, "/printer/objects/query?exclude_object=objects,excluded_objects")) return;
+  if (!http_get(g_conns[slot], http, "/printer/objects/query?exclude_object=objects,excluded_objects")) return;
   JsonDocument filter;
   filter["result"]["status"]["exclude_object"]["objects"][0]["name"] = true;
   filter["result"]["status"]["exclude_object"]["excluded_objects"] = true;
@@ -338,92 +383,140 @@ void fetch_objects() {
   if (e) return;
   String out;
   serializeJson(doc["result"], out);
-  post_text(Ev::Status, out.c_str(), out.length());
+  post_text(slot, Ev::Status, out.c_str(), out.length());
 }
 
-void apply_config(const Config& c) {
-  g_conf = c;
-  if (g_ws) g_ws->disconnect();
-  g_connected = false;
-  g_subscribed = false;
-  g_have_url = moonraker_parse_url(c.url, g_url);
-  g_down_since = millis();
-  g_offline_posted = false;
-  if (!g_have_url) return;
-  if (!g_ws) {
-    g_ws = new WebSocketsClient();
-    g_ws->onEvent(on_ws);
+// Socket task, with c.lock held.
+void apply_slot(uint8_t slot, const char* url, const char* key, uint32_t gen) {
+  Conn& c = g_conns[slot];
+  c.gen = gen;
+  if (!strcmp(c.url, url) && !strcmp(c.key, key)) return;  // unchanged: keep the link
+  strlcpy(c.url, url, sizeof c.url);
+  strlcpy(c.key, key, sizeof c.key);
+  if (c.ws) c.ws->disconnect();
+  g_connected[slot] = false;
+  c.subscribed = false;
+  for (auto& p : c.pending) p.kind = Pending::None;
+  c.have_url = moonraker_parse_url(url, c.addr);
+  c.down_since = millis();
+  c.offline_posted = false;
+  if (!c.have_url) {
+    // Not a Klipper printer any more: give the socket's memory back.
+    delete c.ws;
+    c.ws = nullptr;
+    return;
   }
-  if (c.key[0]) {
+  if (!c.ws) {
+    c.ws = new WebSocketsClient();
+    c.ws->onEvent([slot](WStype_t type, uint8_t* payload, size_t len) { on_ws(slot, type, payload, len); });
+  }
+  if (key[0]) {
     char header[80];
-    snprintf(header, sizeof header, "X-Api-Key: %s", c.key);
-    g_ws->setExtraHeaders(header);
+    snprintf(header, sizeof header, "X-Api-Key: %s", key);
+    c.ws->setExtraHeaders(header);
   } else {
-    g_ws->setExtraHeaders(nullptr);
+    c.ws->setExtraHeaders(nullptr);
   }
-  g_ws->begin(g_url.host, g_url.port, "/websocket");
-  g_ws->setReconnectInterval(1000);
-  g_ws->enableHeartbeat(2000, 2000, 2);
+  c.ws->begin(c.addr.host, c.addr.port, "/websocket");
+  c.ws->setReconnectInterval(1000);
+  c.ws->enableHeartbeat(2000, 2000, 2);
 }
 
-void run_command(const Command& c) {
-  switch (c.kind) {
-    case Cmd::Call: {
-      const bool gcode = !strcmp(c.method, "printer.gcode.script");
-      if (!g_connected || !send_rpc(Pending::Call, c.method, c.params, gcode ? kGcodeTimeoutMs : kCallTimeoutMs))
-        banner(c.method, "Printer isn't connected");
-      break;
+void apply_config(const Config& cfg) {
+  for (uint8_t i = 0; i < kMaxPrinters; ++i) {
+    Conn& c = g_conns[i];
+    xSemaphoreTake(c.lock, portMAX_DELAY);
+    apply_slot(i, cfg.url[i], cfg.key[i], cfg.gen[i]);
+    xSemaphoreGive(c.lock);
+  }
+}
+
+// Call task. Waits for the socket only while the socket task services that one
+// socket; a connected socket's loop() is quick, and one that's down fails here first.
+void run_call(const Command& cmd) {
+  Conn& c = g_conns[cmd.slot];
+  const bool gcode = cmd.kind == Cmd::Call && !strcmp(cmd.method, "printer.gcode.script");
+  bool sent = false, stale = false;
+  if (g_connected[cmd.slot] && xSemaphoreTake(c.lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    stale = cmd.gen != c.gen;  // the slot holds another printer now: never send it this
+    if (!stale && c.have_url && g_connected[cmd.slot]) {
+      sent = cmd.kind == Cmd::Call
+                 ? send_rpc(c, Pending::Call, cmd.method, cmd.params, gcode ? kGcodeTimeoutMs : kCallTimeoutMs)
+                 : send_rpc(c, Pending::Macros, "printer.objects.list", nullptr, kCallTimeoutMs);
     }
-    case Cmd::Macros:
-      if (g_connected) send_rpc(Pending::Macros, "printer.objects.list", nullptr, kCallTimeoutMs);
-      break;
-    case Cmd::Files: fetch_files(); break;
-    case Cmd::Objects: fetch_objects(); break;
+    xSemaphoreGive(c.lock);
   }
+  if (!sent && !stale && cmd.kind == Cmd::Call) banner(cmd.slot, cmd.method, "Printer isn't connected");
 }
 
-void task(void*) {
-  Config c;
+void call_task(void*) {
+  Command cmd;
   for (;;) {
-    if (xQueueReceive(g_cfg, &c, 0) == pdTRUE) apply_config(c);
+    if (xQueueReceive(g_calls, &cmd, portMAX_DELAY) != pdTRUE) continue;
+    if (cmd.slot < kMaxPrinters) run_call(cmd);
+    free(cmd.params);
+  }
+}
 
-    if (g_have_url && WiFi.status() == WL_CONNECTED) {
-      g_ws->loop();
-      const uint32_t now = millis();
-      if (!g_connected) {
-        // Back off 1 → 30 s: half the time we've been down.
-        uint32_t down = now - g_down_since;
-        g_ws->setReconnectInterval(std::min<uint32_t>(30000, std::max<uint32_t>(1000, down / 2)));
-      } else if (!g_subscribed && int32_t(now - g_subscribe_at) >= 0) {
-        subscribe();
-      }
-      for (auto& p : g_pending) {
-        if (p.kind != Pending::None && int32_t(now - p.deadline) >= 0) {
-          if (p.kind == Pending::Call) banner(p.method, "Printer didn't respond");
-          p.kind = Pending::None;
-        }
+// Socket task, with c.lock held.
+void service(uint8_t slot, uint32_t now) {
+  Conn& c = g_conns[slot];
+  if (!c.have_url) return;
+  const bool up = g_connected[slot];
+  if (WiFi.status() == WL_CONNECTED) {
+    c.ws->loop();
+    if (!up) {
+      // Back off 1 → 30 s: half the time we've been down.
+      uint32_t down = now - c.down_since;
+      c.ws->setReconnectInterval(std::min<uint32_t>(30000, std::max<uint32_t>(1000, down / 2)));
+    } else if (!c.subscribed && int32_t(now - c.subscribe_at) >= 0) {
+      subscribe(c);
+    }
+    for (auto& p : c.pending) {
+      if (p.kind != Pending::None && int32_t(now - p.deadline) >= 0) {
+        if (p.kind == Pending::Call) banner(slot, p.method, "Printer didn't respond");
+        p.kind = Pending::None;
       }
     }
-    if (g_have_url && !g_connected && !g_offline_posted && millis() - g_down_since > kOfflineGraceMs) {
-      g_offline_posted = true;
-      post(Ev::Offline, nullptr, 0);
+  }
+  if (!g_connected[slot] && !c.offline_posted && millis() - c.down_since > kOfflineGraceMs) {
+    c.offline_posted = true;
+    post(slot, Ev::Offline, nullptr, 0);
+  }
+}
+
+void socket_task(void*) {
+  auto* cfg = static_cast<Config*>(malloc(sizeof(Config)));  // too big for this stack
+  for (;;) {
+    if (cfg && xQueueReceive(g_cfg, cfg, 0) == pdTRUE) apply_config(*cfg);
+
+    for (uint8_t i = 0; i < kMaxPrinters; ++i) {
+      Conn& c = g_conns[i];
+      xSemaphoreTake(c.lock, portMAX_DELAY);
+      service(i, millis());
+      xSemaphoreGive(c.lock);
     }
 
     Command cmd;
-    while (xQueueReceive(g_cmds, &cmd, 0) == pdTRUE) {
-      run_command(cmd);
+    while (xQueueReceive(g_fetches, &cmd, 0) == pdTRUE) {
+      // gen is written only on this task, so it can be read without the lock.
+      if (cmd.slot < kMaxPrinters && g_conns[cmd.slot].have_url && cmd.gen == g_conns[cmd.slot].gen) {
+        if (cmd.kind == Cmd::Files) fetch_files(cmd.slot);
+        else fetch_objects(cmd.slot);
+      }
       free(cmd.params);
     }
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
-bool queue_cmd(Cmd kind, const char* method, const char* params) {
-  if (!g_cmds) return false;
-  Command c{kind, {}, nullptr};
+bool queue_cmd(int slot, Cmd kind, const char* method, const char* params) {
+  if (!g_calls || slot < 0 || slot >= kMaxPrinters) return false;
+  Command c{kind, static_cast<uint8_t>(slot), g_gen[slot], {}, nullptr};
   if (method) strlcpy(c.method, method, sizeof c.method);
   if (params && !(c.params = dup(params, strlen(params)))) return false;
-  if (xQueueSend(g_cmds, &c, 0) != pdTRUE) {
+  QueueHandle_t q = kind == Cmd::Call || kind == Cmd::Macros ? g_calls : g_fetches;
+  if (xQueueSend(q, &c, 0) != pdTRUE) {
     free(c.params);
     return false;
   }
@@ -433,98 +526,171 @@ bool queue_cmd(Cmd kind, const char* method, const char* params) {
 }  // namespace
 
 void moonraker_begin() {
-  moonraker_reset(g_state.printer);
+  moonraker_reset(g_blank.printer);
+  g_conns = new Conn[kMaxPrinters];
+  for (int i = 0; i < kMaxPrinters; ++i) g_conns[i].lock = xSemaphoreCreateMutex();
   g_events = xQueueCreate(16, sizeof(Event));
-  g_cmds = xQueueCreate(8, sizeof(Command));
+  g_calls = xQueueCreate(8, sizeof(Command));
+  g_fetches = xQueueCreate(8, sizeof(Command));
   g_cfg = xQueueCreate(1, sizeof(Config));
-  xTaskCreatePinnedToCore(task, "moonraker", 6656, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(socket_task, "moonraker", 6656, nullptr, 1, nullptr, 0);
+  // Above the socket task, so a queued call goes out as soon as its socket is free.
+  xTaskCreatePinnedToCore(call_task, "moonraker_call", 4096, nullptr, 2, nullptr, 0);
   moonraker_reconfigure();
 }
 
 void moonraker_reconfigure() {
-  Config c{};
-  strlcpy(c.url, settings().moonraker_url, sizeof c.url);
-  strlcpy(c.key, settings().moonraker_key, sizeof c.key);
-  g_state.configured = c.url[0] != '\0';
-  if (!g_state.configured) moonraker_reset(g_state.printer);
-  xQueueOverwrite(g_cfg, &c);
-  bus_publish(Topic::Sovol, &g_state);
+  auto* c = static_cast<Config*>(calloc(1, sizeof(Config)));  // ~1 KB: off the UI task's stack
+  if (!c) return;
+  const PrinterList& list = settings().printers;
+  for (int i = 0; i < kMaxPrinters; ++i) {
+    const bool klipper = i < list.count && list.slots[i].kind == PrinterKind::Klipper;
+    if (klipper) {
+      strlcpy(c->url[i], list.slots[i].url, sizeof c->url[i]);
+      strlcpy(c->key[i], list.slots[i].key, sizeof c->key[i]);
+    }
+    // Another printer (or none) in this slot: a new generation, so anything still
+    // queued for the old one is dropped on both sides.
+    const uint32_t h = c->url[i][0] ? hash(c->url[i]) : 0;
+    if (h != g_url_hash[i] || g_gen[i] == 0) {
+      g_url_hash[i] = h;
+      g_gen[i]++;
+    }
+    c->gen[i] = g_gen[i];
+    if (!klipper || !c->url[i][0]) {
+      free(g_ui[i]);
+      g_ui[i] = nullptr;
+      continue;
+    }
+    // A slot that now holds another printer starts from a blank state.
+    if (g_ui[i] && (strcmp(c->url[i], g_ui[i]->state.url) != 0 || g_ui[i]->gen != g_gen[i])) {
+      free(g_ui[i]);
+      g_ui[i] = nullptr;
+    }
+    if (!g_ui[i]) {
+      g_ui[i] = static_cast<UiSlot*>(calloc(1, sizeof(UiSlot)));
+      if (!g_ui[i]) continue;  // shows as not set up
+      moonraker_reset(g_ui[i]->state.printer);
+      strlcpy(g_ui[i]->state.url, c->url[i], sizeof g_ui[i]->state.url);
+      g_ui[i]->state.configured = true;
+      g_ui[i]->gen = g_gen[i];
+    }
+  }
+  if (g_cfg) xQueueOverwrite(g_cfg, c);
+  free(c);
 }
 
 void moonraker_loop() {
   Event ev;
-  bool changed = false;
+  bool changed[kMaxPrinters] = {};
   while (xQueueReceive(g_events, &ev, 0) == pdTRUE) {
+    // No longer a Klipper printer, or posted for the printer that used to be in this slot.
+    if (ev.slot >= kMaxPrinters || !g_ui[ev.slot] || ev.gen != g_ui[ev.slot]->gen) {
+      free(ev.data);
+      continue;
+    }
+    UiSlot& u = *g_ui[ev.slot];
+    KlipperState& st = u.state;
     switch (ev.kind) {
       case Ev::Status:
-        moonraker_merge(g_state.printer, static_cast<const char*>(ev.data), ev.count);
-        changed = true;
+        if (st.configured) {
+          moonraker_merge(st.printer, static_cast<const char*>(ev.data), ev.count);
+          changed[ev.slot] = true;
+        }
         break;
       case Ev::Offline:
-        g_state.printer.phase = PrintPhase::Offline;
-        g_state.printer.klippy = 0;
-        changed = true;
+        if (st.configured) {
+          st.printer.phase = PrintPhase::Offline;
+          st.printer.klippy = 0;
+          changed[ev.slot] = true;
+        }
         break;
       case Ev::Banner:
-        strlcpy(g_state.banner, static_cast<const char*>(ev.data), sizeof g_state.banner);
-        g_state.banner_seq++;
-        changed = true;
+        strlcpy(st.banner, static_cast<const char*>(ev.data), sizeof st.banner);
+        st.banner_seq++;
+        changed[ev.slot] = true;
         break;
       case Ev::Files:
-        if (g_files_cb) g_files_cb(static_cast<const FileEntry*>(ev.data), ev.count);
-        g_files_cb = nullptr;
+        if (u.files_cb) u.files_cb(static_cast<const FileEntry*>(ev.data), ev.count);
+        u.files_cb = nullptr;
         break;
       case Ev::Macros: {
         auto* names = static_cast<char(*)[kMacroLen]>(ev.data);
         const char* ptrs[kMaxMacros];
         for (size_t i = 0; i < ev.count; i++) ptrs[i] = names[i];
-        if (g_macros_cb) g_macros_cb(ptrs, ev.count);
-        g_macros_cb = nullptr;
+        if (u.macros_cb) u.macros_cb(ptrs, ev.count);
+        u.macros_cb = nullptr;
         break;
       }
     }
     free(ev.data);
   }
-  if (!changed) return;
-  // A new file means new objects: fetch their names (not subscribed, see kSubscribe).
-  if (strcmp(g_last_filename, g_state.printer.filename) != 0) {
-    strlcpy(g_last_filename, g_state.printer.filename, sizeof g_last_filename);
-    if (g_last_filename[0]) queue_cmd(Cmd::Objects, nullptr, nullptr);
-    else g_state.printer.object_count = 0, g_state.printer.excluded_mask = 0;
-  }
+  for (int i = 0; i < kMaxPrinters; ++i) {
+    if (!changed[i] || !g_ui[i]) continue;
+    UiSlot& u = *g_ui[i];
+    PrinterState& p = u.state.printer;
+    // A new file means new objects: fetch their names (not subscribed, see kSubscribe).
+    if (strcmp(u.last_filename, p.filename) != 0) {
+      strlcpy(u.last_filename, p.filename, sizeof u.last_filename);
+      if (u.last_filename[0]) queue_cmd(i, Cmd::Objects, nullptr, nullptr);
+      else p.object_count = 0, p.excluded_mask = 0;
+    }
 #ifdef DB_MOONRAKER_LOG
-  static uint32_t last_log = 0;
-  if (millis() - last_log > 5000) {
-    last_log = millis();
-    const PrinterState& p = g_state.printer;
-    log_w("sovol phase=%d nozzle=%.1f/%.0f bed=%.1f/%.0f progress=%.3f eta=%ld objects=%u msg='%s'", int(p.phase),
-          p.nozzle, p.nozzle_target, p.bed, p.bed_target, p.progress, long(p.eta_s), p.object_count, p.message);
-  }
+    static uint32_t last_log = 0;
+    if (millis() - last_log > 5000) {
+      last_log = millis();
+      log_w("klipper[%d] phase=%d nozzle=%.1f/%.0f bed=%.1f/%.0f progress=%.3f eta=%ld objects=%u msg='%s'", i,
+            int(p.phase), p.nozzle, p.nozzle_target, p.bed, p.bed_target, p.progress, long(p.eta_s), p.object_count,
+            p.message);
+    }
 #endif
-  bus_publish(Topic::Sovol, &g_state);
+    printers_publish(i);
+  }
 }
 
-const SovolState& moonraker_state() { return g_state; }
+uint32_t moonraker_generation(int slot) { return slot >= 0 && slot < kMaxPrinters ? g_gen[slot] : 0; }
 
-bool moonraker_call(const char* method, const char* params_json) {
-  if (!g_connected) return false;
-  return queue_cmd(Cmd::Call, method, params_json);
+const KlipperState& moonraker_state(int slot) {
+  if (slot < 0 || slot >= kMaxPrinters || !g_ui[slot]) return g_blank;
+  return g_ui[slot]->state;
 }
 
-bool moonraker_gcode(const char* script) {
+#ifdef DB_DEBUG_TOOLS
+void moonraker_debug_set(int slot, const PrinterState& p) {
+  if (slot < 0 || slot >= kMaxPrinters) return;
+  if (!g_ui[slot] && !(g_ui[slot] = static_cast<UiSlot*>(calloc(1, sizeof(UiSlot))))) return;
+  g_ui[slot]->state.configured = true;
+  g_ui[slot]->state.printer = p;
+  printers_publish(slot);
+}
+#endif
+
+bool moonraker_call(int slot, const char* method, const char* params_json) {
+  if (slot < 0 || slot >= kMaxPrinters || !g_connected[slot]) return false;
+  return queue_cmd(slot, Cmd::Call, method, params_json);
+}
+
+bool moonraker_gcode(int slot, const char* script) {
   JsonDocument d;
   d["script"] = script;
   String params;
   serializeJson(d, params);
-  return moonraker_call("printer.gcode.script", params.c_str());
+  return moonraker_call(slot, "printer.gcode.script", params.c_str());
 }
 
-void moonraker_list_files(void (*cb)(const FileEntry*, size_t)) {
-  g_files_cb = cb;
-  if (!queue_cmd(Cmd::Files, nullptr, nullptr)) g_files_cb = nullptr;
+void moonraker_list_files(int slot, void (*cb)(const FileEntry*, size_t)) {
+  if (slot < 0 || slot >= kMaxPrinters || !g_ui[slot]) return;
+  g_ui[slot]->files_cb = cb;
+  if (!queue_cmd(slot, Cmd::Files, nullptr, nullptr)) g_ui[slot]->files_cb = nullptr;
 }
 
-void moonraker_list_macros(void (*cb)(const char* const*, size_t)) {
-  g_macros_cb = cb;
-  if (!queue_cmd(Cmd::Macros, nullptr, nullptr)) g_macros_cb = nullptr;
+void moonraker_list_macros(int slot, void (*cb)(const char* const*, size_t)) {
+  if (slot < 0 || slot >= kMaxPrinters || !g_ui[slot]) return;
+  g_ui[slot]->macros_cb = cb;
+  if (!queue_cmd(slot, Cmd::Macros, nullptr, nullptr)) g_ui[slot]->macros_cb = nullptr;
+}
+
+void moonraker_drop_callbacks() {
+  for (UiSlot* u : g_ui)
+    if (u) u->files_cb = nullptr, u->macros_cb = nullptr;
 }

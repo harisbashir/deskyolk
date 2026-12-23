@@ -11,7 +11,7 @@ sealed class FakeMqtt : IBambuMqtt
     public readonly List<string> Subscribed = new();
     public readonly List<(string Topic, string Payload)> Published = new();
     public bool Disposed;
-    public event Action<string>? Message;
+    public event Action<string, string>? Message;
     public event Action? Disconnected;
 
     public Task<MqttConnectResult> ConnectAsync(string host, string username, string password, CancellationToken ct)
@@ -29,7 +29,7 @@ sealed class FakeMqtt : IBambuMqtt
     }
 
     public int Pushalls { get { lock (Published) return Published.Count(p => p.Payload.Contains("pushall")); } }
-    public void Report(string json) => Message?.Invoke(json);
+    public void Report(string json, string serial = "SER1") => Message?.Invoke($"device/{serial}/report", json);
     public void Drop() => Disconnected?.Invoke();
     public ValueTask DisposeAsync() { Disposed = true; return ValueTask.CompletedTask; }
 }
@@ -41,7 +41,7 @@ public class BambuClientTests : IAsyncDisposable
     readonly Queue<FakeMqtt> _next = new();
     readonly CancellationTokenSource _cts = new();
     readonly List<BambuStatus> _changes = new();
-    BambuLogin? _login = new("42", "acc", "SER1", "global");
+    BambuLogin? _login = new("42", "acc", ["SER1"], "global");
     readonly BambuClient _client;
     Task? _run;
 
@@ -53,9 +53,10 @@ public class BambuClientTests : IAsyncDisposable
             lock (_made) _made.Add(m);
             return m;
         }, () => _login, _time);
-        _client.Changed += s => { lock (_changes) _changes.Add(s); };
+        _client.Changed += (serial, s) => { if (serial == "SER1") lock (_changes) _changes.Add(s); };
     }
 
+    BambuStatus Current => _client.Status("SER1");
     FakeMqtt Last { get { lock (_made) return _made[^1]; } }
     int Made { get { lock (_made) return _made.Count; } }
     void Start() => _run = _client.RunAsync(_cts.Token);
@@ -87,7 +88,7 @@ public class BambuClientTests : IAsyncDisposable
         _time.Advance(TimeSpan.FromMinutes(5));
         await Task.Delay(50);
         Assert.Equal(0, Made);
-        Assert.Equal(BambuPhase.NotSetUp, _client.Current.Phase);
+        Assert.Equal(BambuPhase.NotSetUp, Current.Phase);
     }
 
     [Fact]
@@ -114,8 +115,8 @@ public class BambuClientTests : IAsyncDisposable
     {
         var m = await ConnectedAsync();
         m.Report(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "bambu_pushall.json")));
-        Assert.Equal(BambuPhase.Printing, _client.Current.Phase);
-        Assert.Equal(42, _client.Current.Pct);
+        Assert.Equal(BambuPhase.Printing, Current.Phase);
+        Assert.Equal(42, Current.Pct);
         lock (_changes) Assert.Equal(BambuPhase.Printing, _changes[^1].Phase);
     }
 
@@ -135,8 +136,8 @@ public class BambuClientTests : IAsyncDisposable
     {
         _next.Enqueue(new FakeMqtt { Result = MqttConnectResult.AuthFailed });
         Start();
-        await Wait.Until(() => _client.Current.TokenExpired, "token expired");
-        Assert.Equal(BambuPhase.Offline, _client.Current.Phase);
+        await Wait.Until(() => Current.TokenExpired, "token expired");
+        Assert.Equal(BambuPhase.Offline, Current.Phase);
         _time.Advance(TimeSpan.FromMinutes(5));
         await Task.Delay(50);
         Assert.Equal(1, Made);  // no hammering the broker with a dead token
@@ -145,7 +146,7 @@ public class BambuClientTests : IAsyncDisposable
         _client.Reconfigure();
         await Wait.Until(() => Made == 2 && Last.Pushalls == 1, "reconnect");
         Assert.Equal("acc2", Last.Password);
-        Assert.False(_client.Current.TokenExpired);
+        Assert.False(Current.TokenExpired);
     }
 
     [Fact]
@@ -153,19 +154,19 @@ public class BambuClientTests : IAsyncDisposable
     {
         var m = await ConnectedAsync();
         m.Report("""{"print":{"gcode_state":"IDLE"}}""");
-        Assert.Equal(BambuPhase.Idle, _client.Current.Phase);
+        Assert.Equal(BambuPhase.Idle, Current.Phase);
         // Quiet for 5.5 min → second pushall; nobody answers within 30 s → off.
         await AdvanceUntil(() => m.Pushalls == 2, "second pushall", TimeSpan.FromMinutes(6));
-        await AdvanceUntil(() => _client.Current.Phase == BambuPhase.Offline, "offline", TimeSpan.FromSeconds(40));
+        await AdvanceUntil(() => Current.Phase == BambuPhase.Offline, "offline", TimeSpan.FromSeconds(40));
         m.Report("""{"print":{"nozzle_temper":24}}""");
-        Assert.Equal(BambuPhase.Idle, _client.Current.Phase);
+        Assert.Equal(BambuPhase.Idle, Current.Phase);
     }
 
     [Fact]
     public async Task NoAnswerAtAll_MarksOffline()
     {
         await ConnectedAsync();
-        await AdvanceUntil(() => _client.Current.Phase == BambuPhase.Offline, "offline", TimeSpan.FromSeconds(40));
+        await AdvanceUntil(() => Current.Phase == BambuPhase.Offline, "offline", TimeSpan.FromSeconds(40));
     }
 
     [Fact]
@@ -174,7 +175,7 @@ public class BambuClientTests : IAsyncDisposable
         var m = await ConnectedAsync();
         m.Report("""{"print":{"gcode_state":"RUNNING"}}""");
         m.Drop();
-        await Wait.Until(() => _client.Current.Phase == BambuPhase.Offline, "offline");
+        await Wait.Until(() => Current.Phase == BambuPhase.Offline, "offline");
         await AdvanceUntil(() => Made == 2 && Last.Pushalls == 1, "reconnect", TimeSpan.FromSeconds(15));
         Assert.True(m.Disposed);
     }
@@ -198,8 +199,8 @@ public class BambuClientTests : IAsyncDisposable
     {
         _login = _login! with { AccessToken = "" };
         Start();
-        await Wait.Until(() => _client.Current.TokenExpired, "signed out");
-        Assert.Equal(BambuPhase.Offline, _client.Current.Phase);
+        await Wait.Until(() => Current.TokenExpired, "signed out");
+        Assert.Equal(BambuPhase.Offline, Current.Phase);
         Assert.Equal(0, Made);
     }
 
@@ -209,7 +210,50 @@ public class BambuClientTests : IAsyncDisposable
         var m = await ConnectedAsync();
         _login = null;
         _client.Reconfigure();
-        await Wait.Until(() => _client.Current.Phase == BambuPhase.NotSetUp && m.Disposed, "not set up");
+        await Wait.Until(() => Current.Phase == BambuPhase.NotSetUp && m.Disposed, "not set up");
+    }
+
+    [Fact]
+    public async Task SeveralPrinters_OneSession_EachTrackedByTopic()
+    {
+        _login = _login! with { Serials = ["SER1", "SER2"] };
+        Start();
+        await Wait.Until(() => Made == 1 && Last.Pushalls == 2, "connect and two pushalls");
+        var m = Last;
+        Assert.Equal(["device/SER1/report", "device/SER2/report"], m.Subscribed);
+        m.Report("""{"print":{"gcode_state":"RUNNING","mc_percent":5}}""", "SER2");
+        m.Report("""{"print":{"gcode_state":"IDLE"}}""", "SER1");
+        m.Report("""{"print":{"gcode_state":"RUNNING"}}""", "NOT_WATCHED");
+        Assert.Equal(BambuPhase.Printing, _client.Status("SER2").Phase);
+        Assert.Equal(5, _client.Status("SER2").Pct);
+        Assert.Equal(BambuPhase.Idle, _client.Status("SER1").Phase);
+        Assert.Equal(BambuPhase.NotSetUp, _client.Status("NOT_WATCHED").Phase);
+    }
+
+    [Fact]
+    public async Task OnlyTheSilentPrinter_GoesOffline()
+    {
+        _login = _login! with { Serials = ["SER1", "SER2"] };
+        Start();
+        await Wait.Until(() => Made == 1 && Last.Pushalls == 2, "connect");
+        Last.Report("""{"print":{"gcode_state":"IDLE"}}""", "SER1");
+        await AdvanceUntil(() => _client.Status("SER2").Phase == BambuPhase.Offline, "SER2 offline", TimeSpan.FromSeconds(40));
+        Assert.Equal(BambuPhase.Idle, _client.Status("SER1").Phase);
+    }
+
+    [Fact]
+    public async Task RemovedPrinter_GoesBackToNotSetUp_AndSessionResubscribes()
+    {
+        _login = _login! with { Serials = ["SER1", "SER2"] };
+        var removed = new List<string>();
+        _client.Changed += (serial, s) => { if (s.Phase == BambuPhase.NotSetUp) lock (removed) removed.Add(serial); };
+        Start();
+        await Wait.Until(() => Made == 1 && Last.Pushalls == 2, "connect");
+        _login = _login with { Serials = ["SER1"] };
+        _client.Reconfigure();
+        await Wait.Until(() => Made == 2 && Last.Pushalls == 1, "resubscribe");
+        Assert.Equal(["device/SER1/report"], Last.Subscribed);
+        lock (removed) Assert.Contains("SER2", removed);
     }
 
     public async ValueTask DisposeAsync()

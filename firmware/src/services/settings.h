@@ -1,10 +1,11 @@
 #pragma once
 #include <cstdint>
 
+#include "printer_slot.h"
+
 // Everything configurable lives here; nothing personal is compiled in.
 struct Settings {
-  char moonraker_url[96];
-  char moonraker_key[64];
+  PrinterList printers;  // from the PC app
   uint8_t pair_key[32];
   bool paired;
   uint8_t brightness;

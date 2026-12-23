@@ -6,7 +6,7 @@
 #include <cstring>
 
 #include "format.h"
-#include "pages/sovol/sovol_view.h"
+#include "pages/klipper/klipper_view.h"
 #include "ui/theme.h"
 #include "ui/widgets/confirm_sheet.h"
 #include "ui/widgets/ring_gauge.h"
@@ -48,13 +48,13 @@ uint32_t objects_signature(const PrinterState& p) {
   return h;
 }
 
-const PrinterState& now() { return moonraker_state().printer; }
+const PrinterState& now() { return sv_state().printer; }
 
 void on_pause(lv_event_t*) {
   const PrinterState& p = now();
   if (!sv_allowed(canPause(p))) return;
   const bool resume = p.phase == PrintPhase::Paused;
-  if (!moonraker_call(resume ? "printer.print.resume" : "printer.print.pause", "{}")) return;
+  if (!sv_call(resume ? "printer.print.resume" : "printer.print.pause", "{}")) return;
   g_busy = true;
   g_busy_from = p.phase;
   g_busy_ms = lv_tick_get();
@@ -64,7 +64,7 @@ void on_pause(lv_event_t*) {
 
 void do_cancel(void*) {
   if (!sv_allowed(canCancel(now()))) return;
-  moonraker_call("printer.print.cancel", "{}");
+  sv_call("printer.print.cancel", "{}");
 }
 
 void on_cancel(lv_event_t*) {
@@ -227,7 +227,7 @@ lv_color_t phase_color(PrintPhase p) {
   }
 }
 
-void update(const SovolState& s) {
+void update(const KlipperState& s) {
   if (!g_ring) return;
   const PrinterState& p = s.printer;
   const bool running = p.phase == PrintPhase::Printing || p.phase == PrintPhase::Paused;
@@ -312,4 +312,4 @@ void destroy() {
 }
 }  // namespace
 
-const SovolTab kTabStatus{"Status", create, update, destroy};
+const KlipperTab kTabStatus{"Status", create, update, destroy};

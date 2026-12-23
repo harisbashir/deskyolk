@@ -54,11 +54,15 @@ void build_filter(MsgType type, JsonDocument& f) {
       break;
     }
     case MsgType::Config:
+    {
       f["moonraker"] = true; f["display"] = true;
+      JsonObject pr = f["printers"].add<JsonObject>();
+      pr["kind"] = true; pr["name"] = true; pr["url"] = true; pr["key"] = true;
+    }
       break;
     case MsgType::OtaBegin: f["size"] = true; f["sha256"] = true; break;
     case MsgType::Bambu:
-      for (const char* k : {"phase", "file", "pct", "remain_min", "layer", "layers", "nozzle", "nozzle_target", "bed",
+      for (const char* k : {"slot", "phase", "file", "pct", "remain_min", "layer", "layers", "nozzle", "nozzle_target", "bed",
                             "bed_target", "color", "error", "token_expired"})
         f[k] = true;
       break;
@@ -160,8 +164,23 @@ void protocol_copy_utf8(char* dst, size_t cap, const char* src) {
   dst[n] = '\0';
 }
 
+void protocol_legacy_printers(const char* url, const char* key, PrinterList& out) {
+  memset(&out, 0, sizeof out);
+  if (url && *url) {
+    PrinterSlot& k = out.slots[out.count++];
+    k.kind = PrinterKind::Klipper;
+    protocol_copy_utf8(k.name, sizeof k.name, "Klipper");
+    protocol_copy_utf8(k.url, sizeof k.url, url);
+    protocol_copy_utf8(k.key, sizeof k.key, key ? key : "");
+  }
+  PrinterSlot& b = out.slots[out.count++];
+  b.kind = PrinterKind::Bambu;
+  protocol_copy_utf8(b.name, sizeof b.name, "Bambu");
+}
+
 MsgType protocol_parse(const char* json, size_t len, ParsedMsg& out) {
   out.type = MsgType::Unknown;
+  out.slot = -1;
   if (!json || len == 0) return MsgType::Unknown;
 
   JsonDocument head_filter;
@@ -245,11 +264,24 @@ MsgType protocol_parse(const char* json, size_t len, ParsedMsg& out) {
     case MsgType::Config: {
       ConfigMsg& c = out.config;
       memset(&c, 0, sizeof c);
+      JsonArrayConst list = doc["printers"];
       JsonObjectConst mr = doc["moonraker"];
-      if (mr) {
-        c.has_moonraker = true;
-        copy(c.moonraker_url, mr["url"]);
-        copy(c.moonraker_key, mr["key"]);
+      if (list) {
+        c.has_printers = true;
+        for (JsonObjectConst e : list) {
+          if (c.printers.count >= kMaxPrinters) break;
+          const PrinterKind kind = printer_kind(e["kind"].as<const char*>());
+          if (kind == PrinterKind::None) continue;  // a kind this firmware doesn't know
+          PrinterSlot& s = c.printers.slots[c.printers.count++];
+          s.kind = kind;
+          copy(s.name, e["name"]);
+          copy(s.url, e["url"]);
+          copy(s.key, e["key"]);
+        }
+      } else if (mr) {
+        // 0.3.x companion: one Klipper printer (when set) and one Bambu.
+        c.has_printers = true;
+        protocol_legacy_printers(mr["url"].as<const char*>(), mr["key"].as<const char*>(), c.printers);
       }
       JsonObjectConst d = doc["display"];
       if (d["brightness"].is<long>()) {
@@ -271,6 +303,10 @@ MsgType protocol_parse(const char* json, size_t len, ParsedMsg& out) {
     case MsgType::Bambu: {
       BambuState& b = out.bambu;
       bambu_reset(b);
+      if (doc["slot"].is<long>()) {
+        const long slot = doc["slot"].as<long>();
+        out.slot = slot >= 0 && slot < kMaxPrinters ? static_cast<int8_t>(slot) : -2;  // -2: bad, dropped
+      }
       b.phase = bambu_phase(doc["phase"].as<const char*>());
       copy(b.filename, doc["file"]);
       b.percent = doc["pct"] | 0;

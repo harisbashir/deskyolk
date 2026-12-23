@@ -39,10 +39,20 @@ public class ProtocolTests
     [Fact]
     public void Encode_Config_NestsGroups()
     {
-        var json = Codec.Encode(new BoardConfig("http://printer.local:7125", "", 200, 300));
+        var json = Codec.Encode(new BoardConfig(
+            [new("bambu", "P1S"), new("klipper", "Voron", "http://printer.local:7125", "key1")], 200, 300));
         var root = Parse(json);
         Assert.Equal("config", root.GetProperty("t").GetString());
+        var printers = root.GetProperty("printers");
+        Assert.Equal(2, printers.GetArrayLength());
+        Assert.Equal("bambu", printers[0].GetProperty("kind").GetString());
+        Assert.Equal("P1S", printers[0].GetProperty("name").GetString());
+        Assert.False(printers[0].TryGetProperty("url", out _));
+        Assert.Equal("http://printer.local:7125", printers[1].GetProperty("url").GetString());
+        Assert.Equal("key1", printers[1].GetProperty("key").GetString());
+        // Boards before 0.4 read their one Klipper printer from here.
         Assert.Equal("http://printer.local:7125", root.GetProperty("moonraker").GetProperty("url").GetString());
+        Assert.Equal("key1", root.GetProperty("moonraker").GetProperty("key").GetString());
         Assert.False(root.TryGetProperty("bambu", out _));  // the PC app holds the Bambu session
         Assert.Equal(200, root.GetProperty("display").GetProperty("brightness").GetInt32());
         Assert.Equal(300, root.GetProperty("display").GetProperty("idle_dim_s").GetInt32());
@@ -51,7 +61,8 @@ public class ProtocolTests
     [Fact]
     public void Encode_Config_OmitsAbsentGroups()
     {
-        var root = Parse(Codec.Encode(new BoardConfig(null, null, 120, null)));
+        var root = Parse(Codec.Encode(new BoardConfig(null, 120, null)));
+        Assert.False(root.TryGetProperty("printers", out _));
         Assert.False(root.TryGetProperty("moonraker", out _));
         Assert.False(root.GetProperty("display").TryGetProperty("idle_dim_s", out _));
     }
@@ -75,6 +86,21 @@ public class ProtocolTests
         Assert.Equal("#00AE42", root.GetProperty("color").GetString());
         Assert.Equal("HMS 0700_8000_0002_0001", root.GetProperty("error").GetString());
         Assert.False(root.GetProperty("token_expired").GetBoolean());
+    }
+
+    [Fact]
+    public void Encode_Bambu_Slot_OnlyWhenSet()
+    {
+        Assert.Equal(3, Parse(Codec.Encode(BambuStatus.NotSetUp with { Slot = 3 })).GetProperty("slot").GetInt32());
+        Assert.False(Parse(Codec.Encode(BambuStatus.NotSetUp)).TryGetProperty("slot", out _));
+    }
+
+    [Fact]
+    public void Encode_Config_EmptyPrinterList_ClearsOlderBoardsKlipper()
+    {
+        var root = Parse(Codec.Encode(new BoardConfig([], null, null)));
+        Assert.Equal(0, root.GetProperty("printers").GetArrayLength());
+        Assert.Equal("", root.GetProperty("moonraker").GetProperty("url").GetString());
     }
 
     [Theory]

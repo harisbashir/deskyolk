@@ -1,4 +1,4 @@
-// Files tab: G-code files on the Sovol, newest first. Tap → "Print <name>?"
+// Files tab: G-code files on the printer, newest first. Tap → "Print <name>?"
 // sheet → printer.print.start. Blocked while printing or paused.
 #include <cstdio>
 #include <cstring>
@@ -6,7 +6,7 @@
 
 #include <ArduinoJson.h>
 
-#include "pages/sovol/sovol_view.h"
+#include "pages/klipper/klipper_view.h"
 #include "ui/theme.h"
 #include "ui/widgets/confirm_sheet.h"
 
@@ -35,19 +35,19 @@ void on_start_confirmed(void*) {
   const int i = g_pending;
   g_pending = -1;
   if (i < 0 || i >= g_count) return;
-  const PrinterState& p = moonraker_state().printer;
+  const PrinterState& p = sv_state().printer;
   if (!sv_allowed(canStartPrint(p))) return;  // state may have changed while the sheet was up
   JsonDocument d;
   d["filename"] = g_paths[i];
   String params;
   serializeJson(d, params);
-  if (!moonraker_call("printer.print.start", params.c_str())) sv_allowed({false, "Printer isn't connected"});
+  if (!sv_call("printer.print.start", params.c_str())) sv_allowed({false, "Printer isn't connected"});
 }
 
 void on_file(lv_event_t* e) {
   const int i = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
   if (i < 0 || i >= g_count) return;
-  if (!sv_allowed(canJog(moonraker_state().printer))) return;  // offline / printing / paused
+  if (!sv_allowed(canJog(sv_state().printer))) return;  // offline / printing / paused
   char name[40], title[56];
   display_name(g_paths[i], name, sizeof name);
   snprintf(title, sizeof title, "Print %s?", name);
@@ -98,7 +98,7 @@ void request() {
   if (!g_list) return;
   lv_obj_clean(g_list);
   sv_label(g_list, &db_font_caption, theme::secondary(), "Loading files…");
-  moonraker_list_files(on_files);
+  sv_list_files(on_files);
 }
 
 void on_refresh(lv_event_t*) { request(); }
@@ -118,7 +118,7 @@ void create(lv_obj_t* body) {
   request();
 }
 
-void update(const SovolState& s) {
+void update(const KlipperState& s) {
   if (!g_list) return;
   const Verdict v = canJog(s.printer);
   sv_text(g_reason, v.ok ? "Newest first" : v.reason);
@@ -129,4 +129,4 @@ void update(const SovolState& s) {
 void destroy() { g_list = g_reason = g_refresh = nullptr; }
 }  // namespace
 
-const SovolTab kTabFiles{"Files", create, update, destroy};
+const KlipperTab kTabFiles{"Files", create, update, destroy};

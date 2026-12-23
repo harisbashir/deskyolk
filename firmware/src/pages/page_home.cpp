@@ -1,4 +1,4 @@
-// Home: clock and weather, compact PC stats, both printers, three quick PC
+// Home: clock and weather, compact PC stats, the two most relevant printers, three quick PC
 // actions and the 10/30 min goal timers. The first page after boot.
 #include <Arduino.h>
 #include <lvgl.h>
@@ -20,6 +20,7 @@
 #include "services/goal_timers.h"
 #include "services/moonraker.h"
 #include "services/pc_ctl.h"
+#include "services/printers.h"
 #include "ui/shell.h"
 #include "ui/theme.h"
 #include "ui/widgets/banner.h"
@@ -41,6 +42,7 @@ struct Stat {
   lv_obj_t* bar;
 };
 struct PrintLine {
+  lv_obj_t* name;
   lv_obj_t* bar;
   lv_obj_t* status;
 };
@@ -66,7 +68,8 @@ lv_obj_t* g_wx_icon = nullptr;
 lv_obj_t* g_wx_temp = nullptr;
 lv_obj_t* g_wx_desc = nullptr;
 Stat g_stats[3];
-PrintLine g_sovol, g_bambu;
+PrintLine g_lines[2];
+lv_obj_t* g_more = nullptr;  // "+N" when more printers than lines
 Action g_acts[kHomeActions];
 Timer g_tmrs[kGoalTimers];
 PcStats g_pc{};
@@ -232,19 +235,23 @@ void render_stats() {
 
 // ---- printers ----------------------------------------------------------------
 
-void set_line(PrintLine& l, bool active, int pct, const char* text, lv_color_t color) {
+// Each line: name | bar | status (the bar only while a job runs).
+constexpr int kBarX = 86;
+constexpr int kBarW = 64;
+
+void set_line(PrintLine& l, bool active, int pct, const char* text, lv_color_t color, int inset = 0) {
   if (active) {
     lv_obj_remove_flag(l.bar, LV_OBJ_FLAG_HIDDEN);
     lv_bar_set_value(l.bar, (pct < 0 ? 0 : (pct > 100 ? 100 : pct)) * 10, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(l.bar, color, LV_PART_INDICATOR);
-    lv_obj_set_x(l.status, 170);
-    lv_obj_set_width(l.status, kInner - 170 - 10);
+    lv_obj_set_x(l.status, kBarX + kBarW + 6);
+    lv_obj_set_width(l.status, kInner - (kBarX + kBarW + 6) - 10 - inset);
     lv_obj_set_style_text_align(l.status, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_color(l.status, theme::label(), 0);
   } else {
     lv_obj_add_flag(l.bar, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_x(l.status, 62);
-    lv_obj_set_width(l.status, kInner - 62 - 10);
+    lv_obj_set_x(l.status, kBarX);
+    lv_obj_set_width(l.status, kInner - kBarX - 10 - inset);
     lv_obj_set_style_text_align(l.status, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_text_color(l.status, color, 0);
   }
@@ -258,44 +265,91 @@ void progress_text(int pct, int32_t left_s, char* out, size_t len) {
   else snprintf(out, len, "%d%%", pct);
 }
 
-void render_sovol(const SovolState& s) {
-  if (!g_root) return;
+void render_klipper(PrintLine& line, const KlipperState& s, int inset) {
   const PrinterState& p = s.printer;
   if (!s.configured) {
-    set_line(g_sovol, false, 0, "Not set up", theme::secondary());
+    set_line(line, false, 0, "Not set up", theme::secondary(), inset);
     return;
   }
   const bool running = p.phase == PrintPhase::Printing || p.phase == PrintPhase::Paused;
   if (!running) {
     const lv_color_t c = p.phase == PrintPhase::Error ? theme::destructive() : theme::secondary();
-    set_line(g_sovol, false, 0, phase_name(p.phase), c);
+    set_line(line, false, 0, phase_name(p.phase), c, inset);
     return;
   }
   const int pct = static_cast<int>(p.progress * 100.0f);
   char buf[32];
   if (p.phase == PrintPhase::Paused) snprintf(buf, sizeof buf, "Paused %d%%", pct);
   else progress_text(pct, p.eta_s, buf, sizeof buf);
-  set_line(g_sovol, true, pct, buf, phase_color(p.phase));
+  set_line(line, true, pct, buf, phase_color(p.phase), inset);
 }
 
-void render_bambu(const BambuState& b) {
-  if (!g_root) return;
+void render_bambu(PrintLine& line, const BambuState& b, int inset) {
   if (b.token_expired) {
-    set_line(g_bambu, false, 0, "Signed out", theme::warning());
+    set_line(line, false, 0, "Signed out", theme::warning(), inset);
     return;
   }
   const bool running = b.phase == BambuPhase::Printing || b.phase == BambuPhase::Paused ||
                        b.phase == BambuPhase::Preparing;
   if (!running) {
     const lv_color_t c = b.phase == BambuPhase::Failed ? theme::destructive() : theme::secondary();
-    set_line(g_bambu, false, 0, bambu_name(b.phase), c);
+    set_line(line, false, 0, bambu_name(b.phase), c, inset);
     return;
   }
   char buf[32];
   if (b.phase == BambuPhase::Preparing) snprintf(buf, sizeof buf, "Preparing");
   else if (b.phase == BambuPhase::Paused) snprintf(buf, sizeof buf, "Paused %d%%", b.percent);
   else progress_text(b.percent, b.remaining_min >= 0 ? b.remaining_min * 60 : -1, buf, sizeof buf);
-  set_line(g_bambu, true, b.percent, buf, bambu_color(b.phase));
+  set_line(line, true, b.percent, buf, bambu_color(b.phase), inset);
+}
+
+void show_line(PrintLine& l, bool on) {
+  for (lv_obj_t* o : {l.name, l.status}) {
+    if (on) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (!on) lv_obj_add_flag(l.bar, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Printing, paused and failed printers first, then the rest in the user's order.
+void render_printers() {
+  if (!g_root) return;
+  const PrinterList& l = printers();
+  PrinterActivity act[kMaxPrinters];
+  uint8_t order[kMaxPrinters];
+  for (int i = 0; i < l.count; ++i) act[i] = printer_activity(i);
+  printers_by_relevance(act, l.count, order);
+
+  const int extra = l.count > 2 ? l.count - 2 : 0;
+  if (extra) {
+    lv_label_set_text_fmt(g_more, "+%d", extra);
+    lv_obj_remove_flag(g_more, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_add_flag(g_more, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (l.count == 0) {
+    show_line(g_lines[0], true);
+    show_line(g_lines[1], false);
+    lv_label_set_text(g_lines[0].name, "Printers");
+    set_line(g_lines[0], false, 0, "Add them in DeskYolk on your PC", theme::secondary());
+    return;
+  }
+  for (int n = 0; n < 2; ++n) {
+    PrintLine& line = g_lines[n];
+    if (n >= l.count) {
+      show_line(line, false);
+      continue;
+    }
+    show_line(line, true);
+    const int slot = order[n];
+    const int inset = n == 1 && extra ? 28 : 0;  // room for "+N"
+    if (strcmp(lv_label_get_text(line.name), l.slots[slot].name) != 0) lv_label_set_text(line.name, l.slots[slot].name);
+    switch (l.slots[slot].kind) {
+      case PrinterKind::Klipper: render_klipper(line, moonraker_state(slot), inset); break;
+      case PrinterKind::Bambu: render_bambu(line, bambu_state(slot), inset); break;
+      default: set_line(line, false, 0, "Not supported yet", theme::secondary(), inset); break;
+    }
+  }
 }
 
 void on_printers_card(lv_event_t*) { shell_show_page("printers"); }
@@ -303,13 +357,17 @@ void on_printers_card(lv_event_t*) { shell_show_page("printers"); }
 PrintLine make_line(lv_obj_t* parent, int y, const char* name) {
   PrintLine l;
   lv_obj_t* n = label(parent, &db_font_caption, theme::label(), name);
-  lv_obj_set_width(n, 50);
+  lv_obj_set_width(n, kBarX - 16);
+  lv_label_set_long_mode(n, LV_LABEL_LONG_DOT);
+  lv_obj_set_height(n, lv_font_get_line_height(&db_font_caption));
   lv_obj_align(n, LV_ALIGN_TOP_LEFT, 10, y + (kLineH - 15) / 2);
-  l.bar = bar(parent, 100, 6, theme::ok());
-  lv_obj_set_pos(l.bar, 62, y + (kLineH - 6) / 2);
+  l.name = n;
+  l.bar = bar(parent, kBarW, 6, theme::ok());
+  lv_obj_set_pos(l.bar, kBarX, y + (kLineH - 6) / 2);
   l.status = label(parent, &db_font_caption, theme::label());
   lv_label_set_long_mode(l.status, LV_LABEL_LONG_DOT);
-  lv_obj_set_pos(l.status, 62, y + (kLineH - 15) / 2);
+  lv_obj_set_height(l.status, lv_font_get_line_height(&db_font_caption));  // one line
+  lv_obj_set_pos(l.status, kBarX, y + (kLineH - 15) / 2);
   return l;
 }
 
@@ -477,8 +535,7 @@ void on_pcctl(Topic, const void*, void*) {
   g_pc_ctl = pc_controls_live();
   render_actions();
 }
-void on_sovol(Topic, const void* p, void*) { render_sovol(*static_cast<const SovolState*>(p)); }
-void on_bambu(Topic, const void* p, void*) { render_bambu(*static_cast<const BambuState*>(p)); }
+void on_printer(Topic, const void*, void*) { render_printers(); }
 
 void create(void* parent) {
   g_root = static_cast<lv_obj_t*>(parent);
@@ -531,8 +588,12 @@ void create(void* parent) {
   lv_obj_add_flag(pc, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_set_style_bg_color(pc, lv_color_lighten(theme::card(), 30), LV_STATE_PRESSED);
   lv_obj_add_event_cb(pc, on_printers_card, LV_EVENT_CLICKED, nullptr);
-  g_sovol = make_line(pc, 0, "SV06");
-  g_bambu = make_line(pc, kLineH, "A1 mini");
+  g_lines[0] = make_line(pc, 0, "");
+  g_lines[1] = make_line(pc, kLineH, "");
+  g_more = label(pc, &db_font_caption, theme::secondary());
+  lv_obj_set_width(g_more, 24);
+  lv_obj_set_style_text_align(g_more, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_align(g_more, LV_ALIGN_TOP_RIGHT, -10, kLineH + (kLineH - 15) / 2);
 
   // Row D: quick actions, then the goal timers.
   for (int i = 0; i < kHomeActions; ++i) {
@@ -562,8 +623,7 @@ void create(void* parent) {
   render_clock(true);
   render_weather();
   render_stats();
-  render_sovol(moonraker_state());
-  render_bambu(bambu_state());
+  render_printers();
   render_actions();
   render_timers();
   lv_timer_create(tick, 250, nullptr);
@@ -577,7 +637,6 @@ void page_home_register() {
   bus_subscribe(Topic::Link, on_link, nullptr);
   bus_subscribe(Topic::Env, on_env, nullptr);
   bus_subscribe(Topic::PcCtl, on_pcctl, nullptr);
-  bus_subscribe(Topic::Sovol, on_sovol, nullptr);
-  bus_subscribe(Topic::Bambu, on_bambu, nullptr);
+  bus_subscribe(Topic::Printer, on_printer, nullptr);
   registry_add(PageInfo{"home", "Home", 0xE0F5 /* house */, 5, create, nullptr, nullptr});
 }
