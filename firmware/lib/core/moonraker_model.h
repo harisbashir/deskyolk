@@ -34,7 +34,8 @@ void moonraker_reset(PrinterState& st);
 // Merges a printer.objects.subscribe/query result ({"status":{...}}), the
 // params of notify_status_update ([{...}, eventtime]) or a bare status
 // object. Only fields present change. Malformed input is ignored.
-void moonraker_merge(PrinterState& st, const char* json, size_t len);
+// False if the JSON couldn't be read (cut off, or no memory): nothing was merged.
+bool moonraker_merge(PrinterState& st, const char* json, size_t len);
 
 // "http://host:port[/...]", "ws://...", or a bare "host[:port]". No port means
 // 7125 for a bare host and 80 when a scheme is given (a reverse proxy).

@@ -55,6 +55,7 @@ lv_obj_t* g_open_btn = nullptr;   // the same while something plays, beside the 
 lv_obj_t* g_state = nullptr;
 char g_state_text[80] = "";
 int g_state_kind = -1;
+lv_timer_t* g_tick = nullptr;
 
 lv_obj_t* label(lv_obj_t* parent, const lv_font_t* font, lv_color_t color) {
   lv_obj_t* l = lv_label_create(parent);
@@ -218,13 +219,16 @@ void on_volume(lv_event_t*) {
   g_vol_changed_ms = millis();
 }
 
+void send_volume() {
+  if (g_vol_pending < 0) return;
+  companion_send_cmd("media.volume", g_vol_pending);
+  g_vol_pending = -1;
+  g_vol_changed_ms = millis();
+}
+
 void tick(lv_timer_t*) {
   const uint32_t now = millis();
-  if (g_vol_pending >= 0 && now - g_vol_changed_ms >= kVolumeDebounceMs) {
-    companion_send_cmd("media.volume", g_vol_pending);
-    g_vol_pending = -1;
-    g_vol_changed_ms = now;
-  }
+  if (now - g_vol_changed_ms >= kVolumeDebounceMs) send_volume();
   static uint32_t last_slow = 0;
   if (now - last_slow >= 500) {
     last_slow = now;
@@ -252,8 +256,17 @@ void on_art(Topic, const void* p, void*) {
 void on_link(Topic, const void*, void*) { render_state(); }
 void on_pcctl(Topic, const void*, void*) { render_mute(); }
 
+// The shell deletes the page when it is left; everything below is built again on return.
+void on_deleted(lv_event_t*) {
+  send_volume();  // a change still waiting out the debounce
+  lv_timer_delete(g_tick);
+  g_tick = nullptr;
+  g_root = nullptr;  // every render checks it before touching the other widgets
+}
+
 void create(void* parent) {
   g_root = static_cast<lv_obj_t*>(parent);
+  lv_obj_add_event_cb(g_root, on_deleted, LV_EVENT_DELETE, nullptr);
 
   g_art_box = lv_obj_create(g_root);
   lv_obj_remove_style_all(g_art_box);
@@ -353,7 +366,7 @@ void create(void* parent) {
   render_media();
   render_mute();
   render_state();
-  lv_timer_create(tick, 50, nullptr);
+  g_tick = lv_timer_create(tick, 50, nullptr);
 }
 
 }  // namespace

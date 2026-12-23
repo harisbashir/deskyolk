@@ -17,6 +17,9 @@
 #include "ui/timer_alert.h"
 #include "ui/theme.h"
 
+// The 8 KB default leaves about 1 KB while the printer view draws.
+SET_LOOP_TASK_STACK_SIZE(12 * 1024);
+
 void setup() {
   Serial.setRxBufferSize(4096);  // USB transport: a config line can be ~1.5 KB
   Serial.begin(921600);

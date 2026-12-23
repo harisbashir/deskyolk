@@ -18,7 +18,7 @@ lv_obj_t* g_pill = nullptr;
 lv_obj_t* g_pill_ring = nullptr;
 lv_obj_t* g_pill_label = nullptr;
 lv_obj_t* g_content = nullptr;
-lv_obj_t* g_pages[kRegistryMaxPages] = {};
+lv_obj_t* g_page = nullptr;  // the current page; null while a pushed view covers it
 lv_obj_t* g_buttons[kRegistryMaxPages] = {};
 lv_obj_t* g_stack[kMaxPushed] = {};
 int g_stack_size = 0;
@@ -52,33 +52,39 @@ void style_item(int i, bool selected) {
   lv_obj_set_style_text_color(icon, selected ? theme::label() : theme::secondary(), 0);
 }
 
-void clear_stack() {
-  while (g_stack_size > 0) shell_pop();
+// Only what is on screen exists: a page is deleted when it is left or covered by a
+// pushed view, and built again from its cached data on return. LVGL's pool can't
+// hold every page plus the printer view, and LVGL hangs when the pool runs out.
+void drop_page() {
+  if (!g_page) return;
+  const PageInfo& page = registry_at(g_current);
+  if (page.on_hide) page.on_hide();
+  lv_obj_t* box = g_page;
+  g_page = nullptr;
+  lv_obj_delete(box);  // the page's LV_EVENT_DELETE handler forgets its widgets
+}
+
+void build_page() {
+  if (g_page || g_current < 0) return;
+  const PageInfo& page = registry_at(g_current);
+  g_page = lv_obj_create(g_content);
+  lv_obj_remove_style_all(g_page);
+  lv_obj_set_size(g_page, LV_PCT(100), LV_PCT(100));
+  lv_obj_remove_flag(g_page, LV_OBJ_FLAG_SCROLLABLE);
+  if (page.create) page.create(g_page);
+  if (page.on_show) page.on_show();
 }
 
 void show_index(int index) {
   if (index < 0 || index >= static_cast<int>(registry_count())) return;
-  clear_stack();
-  if (index == g_current) return;
-  if (g_current >= 0) {
-    const PageInfo& old = registry_at(g_current);
-    lv_obj_add_flag(g_pages[g_current], LV_OBJ_FLAG_HIDDEN);
-    style_item(g_current, false);
-    if (old.on_hide) old.on_hide();
+  while (g_stack_size > 0) lv_obj_delete(g_stack[--g_stack_size]);
+  if (index != g_current) {
+    drop_page();
+    if (g_current >= 0) style_item(g_current, false);
+    style_item(index, true);
+    g_current = index;
   }
-  const PageInfo& page = registry_at(index);
-  if (g_pages[index] == nullptr) {
-    lv_obj_t* box = lv_obj_create(g_content);
-    lv_obj_remove_style_all(box);
-    lv_obj_set_size(box, LV_PCT(100), LV_PCT(100));
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
-    g_pages[index] = box;
-    if (page.create) page.create(box);
-  }
-  lv_obj_remove_flag(g_pages[index], LV_OBJ_FLAG_HIDDEN);
-  style_item(index, true);
-  g_current = index;
-  if (page.on_show) page.on_show();
+  build_page();
 }
 
 void on_item_clicked(lv_event_t* e) {
@@ -232,7 +238,7 @@ void shell_push(lv_obj_t* view) {
   lv_obj_set_size(view, LV_PCT(100), LV_PCT(100));
   lv_obj_set_pos(view, 0, 0);
   if (g_stack_size > 0) lv_obj_add_flag(g_stack[g_stack_size - 1], LV_OBJ_FLAG_HIDDEN);
-  else if (g_current >= 0) lv_obj_add_flag(g_pages[g_current], LV_OBJ_FLAG_HIDDEN);
+  else drop_page();
   g_stack[g_stack_size++] = view;
 }
 
@@ -240,7 +246,7 @@ void shell_pop() {
   if (g_stack_size == 0) return;
   lv_obj_delete(g_stack[--g_stack_size]);
   if (g_stack_size > 0) lv_obj_remove_flag(g_stack[g_stack_size - 1], LV_OBJ_FLAG_HIDDEN);
-  else if (g_current >= 0) lv_obj_remove_flag(g_pages[g_current], LV_OBJ_FLAG_HIDDEN);
+  else build_page();
 }
 
 void shell_set_print_pill(bool visible, int percent, lv_color_t color) {

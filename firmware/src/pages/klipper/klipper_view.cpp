@@ -26,6 +26,7 @@ lv_obj_t* g_menu = nullptr;  // ⋯ popover backdrop on the top layer
 lv_obj_t* g_segs[kTabCount] = {};
 lv_obj_t* g_body = nullptr;
 lv_obj_t* g_state = nullptr;
+lv_timer_t* g_tick = nullptr;
 int g_tab = -1;
 uint32_t g_banner_seen = 0;
 char g_state_text[96] = "";
@@ -100,6 +101,8 @@ void on_seg(lv_event_t* e) { select_tab(static_cast<int>(reinterpret_cast<intptr
 void on_view_deleted(lv_event_t*) {
   if (g_tab >= 0) kTabs[g_tab]->destroy();
   close_menu();
+  if (g_tick) lv_timer_delete(g_tick);
+  g_tick = nullptr;
   g_view = g_body = g_state = g_title = nullptr;
   memset(g_segs, 0, sizeof g_segs);
   g_tab = -1;
@@ -167,6 +170,9 @@ void on_printer(Topic, const void* payload, void*) {
   }
   render(s);
 }
+
+// Time-outs ("Pausing…", a lost macro list) must run out even if the printer goes quiet.
+void on_tick(lv_timer_t*) { render(sv_state()); }
 
 void style_seg(int i, bool selected) {
   lv_obj_set_style_bg_opa(g_segs[i], selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
@@ -380,4 +386,5 @@ void klipper_view_open(int slot) {
 
   select_tab(0);
   render(sv_state());
+  g_tick = lv_timer_create(on_tick, 1000, nullptr);
 }

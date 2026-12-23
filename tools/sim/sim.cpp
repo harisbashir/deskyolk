@@ -119,11 +119,27 @@ void moonraker_debug_set(int slot, const PrinterState& p) {
 bool moonraker_call(int, const char*, const char*) { return true; }
 bool moonraker_gcode(int, const char*) { return true; }
 void moonraker_list_files(int, void (*cb)(const FileEntry*, size_t)) {
+  if (getenv("SIM_STRESS")) {  // as many rows as the page can hold
+    static FileEntry many[kMaxFiles];
+    for (auto& f : many) snprintf(f.path, sizeof f.path, "Printer_0.4mm_PETG_long_slicer_name_%d.gcode", int(&f - many));
+    cb(many, kMaxFiles);
+    return;
+  }
   static FileEntry files[] = {{"benchy.gcode", 0, 2460}, {"cable_clip_x4.gcode", 0, 1980},
                               {"desk_stand_v3.gcode", 0, 15120}, {"calibration_cube.gcode", 0, 1260}};
   cb(files, 4);
 }
 void moonraker_list_macros(int, void (*cb)(const char* const*, size_t)) {
+  if (getenv("SIM_STRESS")) {
+    static char names[kMaxMacros][32];
+    static const char* many[kMaxMacros];
+    for (size_t i = 0; i < kMaxMacros; ++i) {
+      snprintf(names[i], sizeof names[i], "%sFILAMENT_%d", i < 6 ? "PREHEAT_" : "LOAD_", int(i));
+      many[i] = names[i];
+    }
+    cb(many, kMaxMacros);
+    return;
+  }
   static const char* const m[] = {"LOAD_FILAMENT", "UNLOAD_FILAMENT", "PURGE_LINE", "BED_MESH_CALIBRATE"};
   cb(m, 4);
 }
@@ -251,6 +267,63 @@ void wifi_setup_screen() {
   display_snap("wifi-setup");
   lv_obj_delete(s);
 }
+
+// SIM_STRESS=<taps>: random taps, swipes and holds across the whole UI, to catch
+// widgets used after their page was deleted (build with ASAN) and a growing LVGL pool.
+lv_point_t g_touch{};
+bool g_pressed = false;
+void touch_read(lv_indev_t*, lv_indev_data_t* d) {
+  d->point = g_touch;
+  d->state = g_pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+void stress(int taps) {
+  PrinterList& list = settings().printers;
+  list.count = kMaxPrinters;
+  for (int i = 0; i < kMaxPrinters; ++i) {
+    list.slots[i].kind = i == 1 ? PrinterKind::Bambu : PrinterKind::Klipper;
+    snprintf(list.slots[i].name, sizeof list.slots[i].name, "Printer number %d", i);
+    PrinterState p = g_klipper[0].printer;
+    p.object_count = kMaxObjects;
+    for (int o = 0; o < int(kMaxObjects); ++o) snprintf(p.objects[o], sizeof p.objects[o], "object_part_%d", o);
+    if (i != 1) moonraker_debug_set(i, p);
+  }
+  lv_indev_t* indev = lv_indev_create();
+  lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_read_cb(indev, touch_read);
+  srand(1);
+  static const char* const kPages[] = {"home", "pc", "apps", "music", "printers"};
+  for (int i = 0; i < taps; ++i) {
+    if (i % 25 == 0) shell_show_page(kPages[rand() % 5]);
+    if (i % 25 == 12) shell_show_page("printers"), klipper_view_open(0);
+    if (i % 200 == 13 && !lv_obj_get_child_count(lv_layer_top())) {  // every tab in turn
+      for (int t = 0; t < 5; ++t) {
+        g_touch = {theme::kRailWidth + theme::kContentWidth * (2 * t + 1) / 10, 60};
+        g_pressed = true, run(60), g_pressed = false, run(300);
+        lv_mem_monitor_t m;
+        lv_mem_monitor(&m);
+        fprintf(stderr, "tab %d: LVGL used %u\n", t, unsigned(m.total_size - m.free_size));
+      }
+    }
+    if (i % 40 == 0) publish_extras();
+    if (i % 90 == 0) printers_publish(kAllPrinters);
+    g_touch = {rand() % kW, rand() % kH};
+    g_pressed = true;
+    const int kind = rand() % 10;
+    if (kind == 0) {
+      for (int s = 0; s < 8; ++s) g_touch.x += g_touch.x > kW / 2 ? -15 : 15, run(20);
+    } else {
+      run(kind == 1 ? 1800 : 60);
+    }
+    g_pressed = false;
+    run(60 + rand() % 400);
+    if (i % 500 == 0) {
+      lv_mem_monitor_t m;
+      lv_mem_monitor(&m);
+      fprintf(stderr, "stress %d: LVGL used %u, peak %u\n", i, unsigned(m.total_size - m.free_size), unsigned(m.max_used));
+    }
+  }
+}
 }  // namespace
 
 int main() {
@@ -272,6 +345,10 @@ int main() {
   debug_command("#demo 1");
   publish_extras();
   run(1500);
+  if (const char* n = getenv("SIM_STRESS")) {
+    stress(atoi(n));
+    return 0;
+  }
   snap("home", "home");
   snap("pc", "pc");
   snap("apps", "apps");

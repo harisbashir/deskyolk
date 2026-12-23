@@ -4,8 +4,12 @@
 #define LV_CONF_H
 
 #define LV_COLOR_DEPTH 16
+#ifndef LV_USE_STDLIB_MALLOC  // the simulator's ASAN build uses the C library's
 #define LV_USE_STDLIB_MALLOC LV_STDLIB_BUILTIN
+#endif
+#ifndef LV_MEM_SIZE
 #define LV_MEM_SIZE (56 * 1024U)
+#endif
 #define LV_DEF_REFR_PERIOD 20
 #define LV_DPI_DEF 143
 #define LV_USE_OS LV_OS_NONE
@@ -16,6 +20,13 @@
 
 #define LV_USE_ASSERT_NULL 1
 #define LV_USE_ASSERT_MALLOC 1
+// The default handler spins forever; restarting beats a frozen screen.
+#define LV_ASSERT_HANDLER_INCLUDE <stdlib.h>
+#define LV_ASSERT_HANDLER abort();
+
+// Dimmed widgets are drawn through a layer of this size from the pool above. LVGL
+// waits forever for one it can't allocate, so ask for far less than the 24 KB default.
+#define LV_DRAW_LAYER_SIMPLE_BUF_SIZE (6 * 1024)
 
 #define LV_FONT_MONTSERRAT_14 1
 #define LV_FONT_MONTSERRAT_20 1

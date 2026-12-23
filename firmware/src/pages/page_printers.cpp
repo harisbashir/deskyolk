@@ -46,6 +46,7 @@ struct Card {
 lv_obj_t* g_root = nullptr;
 lv_obj_t* g_list = nullptr;  // scrolling grid of cards
 Card g_cards[kMaxPrinters]{};
+int32_t g_scroll = 0;  // where the list was when the page was left
 
 lv_obj_t* text(lv_obj_t* parent, const lv_font_t* font, lv_color_t color, const char* s = "") {
   lv_obj_t* l = lv_label_create(parent);
@@ -238,8 +239,17 @@ void rebuild() {
   lv_obj_set_scrollbar_mode(g_list, l.count > 2 ? LV_SCROLLBAR_MODE_ON : LV_SCROLLBAR_MODE_OFF);
 }
 
+// The shell deletes the page when it is left or a printer is opened; everything below
+// is built again on return.
+void on_deleted(lv_event_t*) {
+  g_scroll = lv_obj_get_scroll_y(g_list);
+  g_root = g_list = nullptr;
+  memset(g_cards, 0, sizeof g_cards);
+}
+
 void create(void* parent) {
   g_root = static_cast<lv_obj_t*>(parent);
+  lv_obj_add_event_cb(g_root, on_deleted, LV_EVENT_DELETE, nullptr);
   // Rows of two cards; vertical so sideways swipes still change page.
   g_list = lv_obj_create(g_root);
   lv_obj_remove_style_all(g_list);
@@ -258,6 +268,8 @@ void create(void* parent) {
   lv_obj_set_style_pad_right(g_list, 2, LV_PART_SCROLLBAR);
   lv_obj_set_style_pad_ver(g_list, theme::kGap, LV_PART_SCROLLBAR);
   rebuild();
+  lv_obj_update_layout(g_list);
+  lv_obj_scroll_to_y(g_list, g_scroll, LV_ANIM_OFF);
 }
 
 void render_klipper(Card& c, const KlipperState& s) {
@@ -399,7 +411,7 @@ void update_pill() {
 void on_printer(Topic, const void* payload, void*) {
   const uint8_t slot = static_cast<const PrinterEvent*>(payload)->slot;
   update_pill();
-  if (slot == kAllPrinters) rebuild();
+  if (slot == kAllPrinters) g_scroll = 0, rebuild();
   else render(slot);
 }
 }  // namespace

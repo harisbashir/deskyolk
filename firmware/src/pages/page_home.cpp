@@ -72,6 +72,7 @@ PrintLine g_lines[2];
 lv_obj_t* g_more = nullptr;  // "+N" when more printers than lines
 Action g_acts[kHomeActions];
 Timer g_tmrs[kGoalTimers];
+lv_timer_t* g_tick = nullptr;
 PcStats g_pc{};
 bool g_have_pc = false;
 bool g_pc_live = false;  // stats are streaming (gauges)
@@ -439,6 +440,7 @@ void on_action(lv_event_t* e) {
 // ---- goal timers ---------------------------------------------------------------
 
 void render_timers() {
+  if (!g_root) return;  // the stop sheet can outlive the page
   const uint32_t now = millis();
   for (int i = 0; i < kGoalTimers; ++i) {
     Timer& t = g_tmrs[i];
@@ -537,8 +539,16 @@ void on_pcctl(Topic, const void*, void*) {
 }
 void on_printer(Topic, const void*, void*) { render_printers(); }
 
+// The shell deletes the page when it is left; everything below is built again on return.
+void on_deleted(lv_event_t*) {
+  lv_timer_delete(g_tick);
+  g_tick = nullptr;
+  g_root = nullptr;  // every render checks it before touching the other widgets
+}
+
 void create(void* parent) {
   g_root = static_cast<lv_obj_t*>(parent);
+  lv_obj_add_event_cb(g_root, on_deleted, LV_EVENT_DELETE, nullptr);
 
   // Row A: clock (left) and weather (right).
   lv_obj_t* clock = plain(g_root);
@@ -626,7 +636,7 @@ void create(void* parent) {
   render_printers();
   render_actions();
   render_timers();
-  lv_timer_create(tick, 250, nullptr);
+  g_tick = lv_timer_create(tick, 250, nullptr);
 }
 
 }  // namespace

@@ -12,7 +12,6 @@ CydDisplay g_tft;
 PanelOptions g_opts{false, false};
 
 constexpr int kBufLines = 16;
-constexpr size_t kExtraPool = 24 * 1024;
 lv_color_t* g_buf1 = nullptr;
 #ifdef DB_DEBUG_TOOLS
 bool g_snapping = false;
@@ -80,13 +79,6 @@ void display_begin() {
 
   const size_t buf_px = DB_SCREEN_W * kBufLines;
   g_buf1 = static_cast<lv_color_t*>(heap_caps_malloc(buf_px * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-
-  // The static pool is capped by the DRAM .bss region, so add a second pool
-  // from the heap. Pages are kept once built; without this the pool runs
-  // out after visiting every page and opening the printer view.
-  if (void* extra = heap_caps_malloc(kExtraPool, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)) {
-    lv_mem_add_pool(extra, kExtraPool);
-  }
 
   lv_display_t* disp = lv_display_create(DB_SCREEN_W, DB_SCREEN_H);
   lv_display_set_flush_cb(disp, flush_cb);

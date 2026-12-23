@@ -45,6 +45,7 @@ lv_obj_t* g_root = nullptr;
 lv_obj_t* g_no_apps = nullptr;
 Tile g_app_tiles[6];
 Tile g_action_tiles[kActions];
+lv_timer_t* g_tick = nullptr;
 bool g_pc_on = false;    // the PC app is connected: apps can launch
 bool g_pc_live = false;  // ... and it sends its control state: actions work
 
@@ -87,14 +88,16 @@ Tile make_tile(int x, int y, lv_event_cb_t cb, intptr_t id, const char* glyph, c
 
 int col_x(int col) { return kM + col * (kTileW + kGap); }
 
-void flash(lv_obj_t* btn) {
+void flash(Tile& tile) {
+  lv_obj_t* btn = tile.btn;
   // In-place feedback: a short accent outline says the command was sent.
   lv_obj_set_style_outline_width(btn, 2, 0);
   lv_obj_set_style_outline_color(btn, theme::accent(), 0);
   lv_obj_set_style_outline_pad(btn, 0, 0);
   lv_timer_t* t = lv_timer_create([](lv_timer_t* t) {
-    lv_obj_set_style_outline_width(static_cast<lv_obj_t*>(lv_timer_get_user_data(t)), 0, 0);
-  }, 600, btn);
+    lv_obj_t* b = static_cast<Tile*>(lv_timer_get_user_data(t))->btn;
+    if (b) lv_obj_set_style_outline_width(b, 0, 0);  // null: the page was left meanwhile
+  }, 600, &tile);
   lv_timer_set_repeat_count(t, 1);
 }
 
@@ -113,7 +116,7 @@ void on_app(lv_event_t* e) {
     banner_show("PC not connected", theme::control(), 2000);
     return;
   }
-  if (send("app.launch", g_apps.slots[i].slot)) flash(g_app_tiles[i].btn);
+  if (send("app.launch", g_apps.slots[i].slot)) flash(g_app_tiles[i]);
 }
 
 void render_app(int i) {
@@ -221,7 +224,7 @@ void on_action(lv_event_t* e) {
       return;
     default: return;
   }
-  if (send(cmd)) flash(g_action_tiles[a].btn);
+  if (send(cmd)) flash(g_action_tiles[a]);
 }
 
 // ---- wiring --------------------------------------------------------------------
@@ -258,8 +261,18 @@ void on_change(Topic, const void*, void*) { refresh(); }
 
 void tick(lv_timer_t*) { refresh(); }
 
+// The shell deletes the page when it is left; everything below is built again on return.
+void on_deleted(lv_event_t*) {
+  lv_timer_delete(g_tick);
+  g_tick = nullptr;
+  g_root = g_no_apps = nullptr;
+  for (Tile& t : g_app_tiles) t = Tile{};
+  for (Tile& t : g_action_tiles) t = Tile{};
+}
+
 void create(void* parent) {
   g_root = static_cast<lv_obj_t*>(parent);
+  lv_obj_add_event_cb(g_root, on_deleted, LV_EVENT_DELETE, nullptr);
   for (int i = 0; i < 6; ++i) {
     g_app_tiles[i] = make_tile(col_x(i % 3), kAppsY + (i / 3) * (kTileH + kGap), on_app, i, ICON_APP, "");
     g_app_tiles[i].image = lv_image_create(g_app_tiles[i].btn);
@@ -281,7 +294,7 @@ void create(void* parent) {
   g_pc_live = g_pc_on && pc_ctl_known();
   render_apps();
   render_actions();
-  lv_timer_create(tick, 500, nullptr);
+  g_tick = lv_timer_create(tick, 500, nullptr);
 }
 
 }  // namespace

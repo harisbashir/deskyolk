@@ -159,11 +159,11 @@ void moonraker_reset(PrinterState& st) {
   st.flow_pct = 100;
 }
 
-void moonraker_merge(PrinterState& st, const char* json, size_t len) {
-  if (!json || len == 0) return;
+bool moonraker_merge(PrinterState& st, const char* json, size_t len) {
+  if (!json || len == 0) return false;
   size_t i = 0;
   while (i < len && (json[i] == ' ' || json[i] == '\n' || json[i] == '\r' || json[i] == '\t')) i++;
-  if (i == len) return;
+  if (i == len) return false;
   const bool array = json[i] == '[';
 
   JsonDocument filter;
@@ -174,13 +174,14 @@ void moonraker_merge(PrinterState& st, const char* json, size_t len) {
     build_status_filter(filter.as<JsonObject>());
   }
   JsonDocument doc;
-  if (deserializeJson(doc, json, len, DeserializationOption::Filter(filter))) return;
+  if (deserializeJson(doc, json, len, DeserializationOption::Filter(filter))) return false;
 
   JsonObjectConst status;
   if (array) status = doc[0];
   else if (doc["status"].is<JsonObjectConst>()) status = doc["status"];
   else status = doc.as<JsonObjectConst>();
   if (status) apply(st, status);
+  return true;
 }
 
 bool moonraker_parse_url(const char* url, MoonrakerUrl& out) {
