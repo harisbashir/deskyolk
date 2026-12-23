@@ -7,6 +7,7 @@
 #include <WiFi.h>
 #include <esp_random.h>
 
+#include <atomic>
 #include <cstring>
 
 #include "assembler.h"
@@ -34,13 +35,14 @@ constexpr uint32_t kIdleTimeoutMs = 15000;  // companion sends stats every secon
 constexpr int kMaxPairFailures = 3;
 
 enum class Transport : uint8_t { None, Ws, Usb };
-enum class EvKind : uint8_t { Connect, Disconnect, Text, Binary };
+enum class EvKind : uint8_t { Connect, Disconnect, Text, Binary, ImageSaved };
 
 struct Event {
   EvKind kind;
   uint32_t client;
   uint8_t* data;  // malloc'd, freed by the loop
-  size_t len;
+  size_t len;     // ImageSaved: the image's id
+  FrameKind image = FrameKind::Art;  // ImageSaved: which kind
 };
 
 AsyncWebServer* g_server = nullptr;
@@ -88,6 +90,82 @@ void post(EvKind kind, uint32_t client, const uint8_t* data, size_t len) {
 
 FrameAssembler g_asm(kMaxBinary);
 
+// The authenticated Wi-Fi client (0: none), kept by the loop for the async_tcp task.
+std::atomic<uint32_t> g_image_client{0};
+
+// Art and icon frames (up to 18 KB) go straight to flash as their TCP chunks
+// arrive: heap is too fragmented to hold a whole one. A finished image is renamed
+// into place, so readers never see half of it, and announced to the loop.
+struct ImageRx {
+  uint32_t client = 0;  // 0: idle
+  File file;
+  FrameKind kind = FrameKind::Art;
+  uint8_t head[kFrameHeaderLen] = {};
+  size_t want = 0;  // whole frame, header included
+  size_t have = 0;
+} g_img;
+
+constexpr const char* kImageTmp = "/icons/incoming.tmp";
+
+void image_abort() {
+  if (!g_img.client) return;
+  g_img.file.close();
+  LittleFS.remove(kImageTmp);
+  g_img.client = 0;
+}
+
+void image_finish() {
+  g_img.file.close();
+  g_img.client = 0;
+  uint32_t id = uint32_t(g_img.head[1]) | uint32_t(g_img.head[2]) << 8 | uint32_t(g_img.head[3]) << 16 |
+                uint32_t(g_img.head[4]) << 24;
+  char path[32];
+  if (g_img.kind == FrameKind::Art) strlcpy(path, "/art/current.bin", sizeof path);
+  else snprintf(path, sizeof path, "/icons/%lu.bin", static_cast<unsigned long>(id));
+  LittleFS.remove(path);
+  if (!LittleFS.rename(kImageTmp, path)) {
+    LittleFS.remove(kImageTmp);
+    return;
+  }
+  Event ev{EvKind::ImageSaved, 0, nullptr, id, g_img.kind};
+  xQueueSend(g_queue, &ev, 0);
+}
+
+// Returns false if the frame isn't an image (an OTA chunk): the caller assembles it.
+bool image_feed(uint32_t client, const AwsFrameInfo& info, const uint8_t* data, size_t len) {
+  if (info.index == 0) {
+    image_abort();
+    if (len == 0 || data[0] == uint8_t(FrameKind::OtaChunk)) return false;
+    if (!g_fs_ok || client != g_image_client.load() || !info.final || info.num != 0) return true;
+    size_t pixels = data[0] == uint8_t(FrameKind::Art)    ? size_t(kArtSize) * kArtSize * 2
+                    : data[0] == uint8_t(FrameKind::Icon) ? size_t(kIconSize) * kIconSize * 2
+                                                          : 0;
+    if (!pixels || info.len != kFrameHeaderLen + pixels) return true;
+    g_img.file = LittleFS.open(kImageTmp, "w");
+    if (!g_img.file) return true;
+    g_img.client = client;
+    g_img.kind = FrameKind(data[0]);
+    g_img.want = info.len;
+    g_img.have = 0;
+  } else if (info.index != g_img.have) {
+    image_abort();
+    return true;
+  }
+  size_t take = len < g_img.want - g_img.have ? len : g_img.want - g_img.have;
+  const uint8_t* p = data;
+  while (take && g_img.have < kFrameHeaderLen) {  // the header may straddle chunks
+    g_img.head[g_img.have++] = *p++;
+    --take;
+  }
+  if (take && g_img.file.write(p, take) != take) {
+    image_abort();
+    return true;
+  }
+  g_img.have += take;
+  if (g_img.have == g_img.want) image_finish();
+  return true;
+}
+
 void post_owned(EvKind kind, uint32_t client, uint8_t* data, size_t len) {
   Event ev{kind, client, data, len};
   if (xQueueSend(g_queue, &ev, 0) != pdTRUE) free(data);
@@ -98,12 +176,16 @@ void on_ws_event(AsyncWebSocket*, AsyncWebSocketClient* c, AwsEventType type, vo
     case WS_EVT_CONNECT: post(EvKind::Connect, c->id(), nullptr, 0); break;
     case WS_EVT_DISCONNECT:
       g_asm.reset(c->id());
+      if (g_img.client == c->id()) image_abort();
       post(EvKind::Disconnect, c->id(), nullptr, 0);
       break;
     case WS_EVT_DATA: {
       // Large frames arrive in TCP-sized chunks; only single-frame messages
       // are accepted (see docs/protocol.md).
       auto* info = static_cast<AwsFrameInfo*>(arg);
+      if (info->opcode == WS_BINARY && (info->index == 0 || g_img.client == c->id()) &&
+          image_feed(c->id(), *info, data, len))
+        break;
       Assembled msg;
       if (!g_asm.feed(c->id(), info->final, info->num, info->index, info->len, data, len, msg)) break;
       if (info->opcode == WS_TEXT && msg.len <= kMaxText) post_owned(EvKind::Text, msg.client, msg.data, msg.len);
@@ -359,6 +441,11 @@ void handle_event(const Event& ev) {
     case EvKind::Binary:
       if (g_session.transport == Transport::Ws && g_session.client == ev.client) handle_binary(ev.data, ev.len);
       return;
+    case EvKind::ImageSaved: {
+      ImageReady img{uint32_t(ev.len)};
+      bus_publish(ev.image == FrameKind::Art ? Topic::MediaArt : Topic::AppIcon, &img);
+      return;
+    }
   }
 }
 
@@ -453,6 +540,7 @@ void companion_link_loop() {
     handle_event(ev);
     free(ev.data);
   }
+  g_image_client = g_session.transport == Transport::Ws && g_session.authed ? g_session.client : 0;
   poll_usb();
 
   uint32_t now = millis();
