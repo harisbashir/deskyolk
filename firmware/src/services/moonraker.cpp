@@ -77,6 +77,7 @@ QueueHandle_t g_fetches = nullptr;
 Config* g_cfg = nullptr;
 portMUX_TYPE g_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool g_connected[kMaxPrinters] = {};
+volatile bool g_resync[kMaxPrinters] = {};  // the UI couldn't read an update: fetch the whole state again
 
 // ---- UI-side state -----------------------------------------------------------
 
@@ -196,13 +197,16 @@ struct Conn {
 // blocks for every frame it receives, so six idle slots mustn't hold memory.
 Conn* volatile g_conns[kMaxPrinters] = {};
 
-void post(uint8_t slot, Ev kind, void* data, size_t count) {
+bool post(uint8_t slot, Ev kind, void* data, size_t count) {
   Event ev{kind, slot, g_conns[slot] ? g_conns[slot]->gen : 0, data, count};
-  if (xQueueSend(g_events, &ev, 0) != pdTRUE) free(data);
+  if (xQueueSend(g_events, &ev, 0) == pdTRUE) return true;
+  free(data);
+  return false;
 }
 
-void post_text(uint8_t slot, Ev kind, const char* s, size_t len) {
-  if (char* p = dup(s, len)) post(slot, kind, p, len);
+bool post_text(uint8_t slot, Ev kind, const char* s, size_t len) {
+  char* p = dup(s, len);
+  return p && post(slot, kind, p, len);
 }
 
 void post_text(uint8_t slot, Ev kind, const char* s) { post_text(slot, kind, s, strlen(s)); }
@@ -318,8 +322,8 @@ void handle_response(uint8_t slot, const char* msg, size_t len) {
         return;  // retried at subscribe_at
       } else {
         size_t rest;
-        if (const char* r = after_key(msg, len, "\"result\":", rest)) post_text(slot, Ev::Status, r, rest);
-        c.subscribed = true;
+        const char* r = after_key(msg, len, "\"result\":", rest);
+        c.subscribed = !r || post_text(slot, Ev::Status, r, rest);  // lost: retried at subscribe_at
       }
       return;
     case Pending::Call:
@@ -339,7 +343,13 @@ void handle_text(uint8_t slot, const char* msg, size_t len) {
   if (const char* m = after_key(msg, len, kMethod, rest)) {
     if (rest >= 20 && !strncmp(m, "notify_status_update", 20)) {
       size_t prest;
-      if (const char* p = after_key(msg, len, "\"params\":", prest)) post_text(slot, Ev::Status, p, prest);
+      const char* p = after_key(msg, len, "\"params\":", prest);
+      // Updates carry only what changed, so a lost one (no memory, full queue) would leave
+      // the state wrong for good, and buttons refused: subscribe again for the whole state.
+      if (p && !post_text(slot, Ev::Status, p, prest) && c.subscribed) {
+        c.subscribed = false;
+        c.subscribe_at = millis() + 1000;
+      }
     } else if (rest >= 19 && !strncmp(m, "notify_klippy_ready", 19)) {
       subscribe(c);
     } else if (rest >= 26 && !strncmp(m, "notify_klippy_disconnected", 26)) {
@@ -405,33 +415,47 @@ void fetch_files(uint8_t slot) {
     banner(slot, "files", "Couldn't load the file list");
     return;
   }
+  // One entry at a time, keeping the newest: a long list held whole can exhaust the heap.
+  auto* files = static_cast<FileEntry*>(calloc(kMaxFiles, sizeof(FileEntry)));
   JsonDocument filter;
-  filter["result"][0]["path"] = true;
-  filter["result"][0]["modified"] = true;
-  JsonDocument doc;
-  DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  filter["path"] = true;
+  filter["modified"] = true;
+  Stream& in = http.getStream();
+  in.setTimeout(kCallTimeoutMs);
+  size_t n = 0;
+  bool more = true;
+  bool ok = files && in.find("\"result\"") && in.find("[");
+  if (ok) {
+    for (int i = 0; i < 100 && !in.available(); ++i) delay(10);
+    if (in.peek() == ']') more = false;  // an empty list
+  }
+  while (ok && more) {
+    JsonDocument f;
+    if (deserializeJson(f, in, DeserializationOption::Filter(filter))) {
+      ok = false;
+      break;
+    }
+    const char* path = f["path"];
+    if (path && strlen(path) < sizeof files[0].path) {  // can't start a cut-off path
+      FileEntry entry{};
+      strlcpy(entry.path, path, sizeof entry.path);
+      entry.modified = uint32_t(f["modified"] | 0.0);
+      if (n < kMaxFiles) {
+        files[n++] = entry;
+      } else {
+        // Replace the oldest kept entry if this one is newer.
+        auto oldest = std::min_element(files, files + n,
+                                       [](const FileEntry& a, const FileEntry& b) { return a.modified < b.modified; });
+        if (entry.modified > oldest->modified) *oldest = entry;
+      }
+    }
+    more = in.findUntil(",", "]");
+  }
   http.end();
-  if (e) {
+  if (!ok) {
+    free(files);
     banner(slot, "files", "Couldn't read the file list");
     return;
-  }
-  auto* files = static_cast<FileEntry*>(calloc(kMaxFiles, sizeof(FileEntry)));
-  if (!files) return;
-  size_t n = 0;
-  for (JsonObjectConst f : doc["result"].as<JsonArrayConst>()) {
-    const char* path = f["path"];
-    if (!path || strlen(path) >= sizeof files[0].path) continue;  // can't start a cut-off path
-    FileEntry entry{};
-    strlcpy(entry.path, path, sizeof entry.path);
-    entry.modified = uint32_t(f["modified"] | 0.0);
-    if (n < kMaxFiles) {
-      files[n++] = entry;
-    } else {
-      // Replace the oldest kept entry if this one is newer.
-      auto oldest = std::min_element(files, files + n,
-                                     [](const FileEntry& a, const FileEntry& b) { return a.modified < b.modified; });
-      if (entry.modified > oldest->modified) *oldest = entry;
-    }
   }
   std::sort(files, files + n, [](const FileEntry& a, const FileEntry& b) { return a.modified > b.modified; });
   post(slot, Ev::Files, files, n);
@@ -558,6 +582,11 @@ void service(uint8_t slot, uint32_t now) {
         c.stuck_since = 0;
         c.ws->drop();
       }
+    }
+    if (g_resync[slot] && c.subscribed) {
+      g_resync[slot] = false;
+      c.subscribed = false;
+      c.subscribe_at = now + 1000;
     }
     if (!up) {
       // Back off 1 → 30 s: half the time we've been down.
@@ -697,7 +726,7 @@ void moonraker_loop() {
     switch (ev.kind) {
       case Ev::Status:
         if (st.configured) {
-          moonraker_merge(st.printer, static_cast<const char*>(ev.data), ev.count);
+          if (!moonraker_merge(st.printer, static_cast<const char*>(ev.data), ev.count)) g_resync[ev.slot] = true;
           changed[ev.slot] = true;
         }
         break;

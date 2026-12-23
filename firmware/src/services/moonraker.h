@@ -23,7 +23,7 @@ struct FileEntry {
   uint32_t est_time_s;  // 0 unknown
 };
 
-constexpr size_t kMaxFiles = 40;
+constexpr size_t kMaxFiles = 20;
 constexpr size_t kMaxMacros = 32;
 
 void moonraker_begin();

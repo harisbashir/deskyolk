@@ -41,6 +41,7 @@ float g_cpu_fan_peak = 0, g_gpu_fan_peak = 0;
 lv_obj_t* g_root = nullptr;
 // Row-major: [0] CPU load, temp, fan, RAM; [1] GPU load, temp, fan, VRAM.
 Cell g_cells[2][4];
+lv_timer_t* g_tick = nullptr;
 lv_obj_t* g_state = nullptr;
 PcStatus g_shown = PcStatus::Connecting;
 char g_state_text[80] = "";
@@ -167,8 +168,16 @@ void on_link(Topic, const void*, void*) { render_state(); }
 
 void tick(lv_timer_t*) { render_state(); }
 
+// The shell deletes the page when it is left; everything below is built again on return.
+void on_deleted(lv_event_t*) {
+  lv_timer_delete(g_tick);
+  g_tick = nullptr;
+  g_root = g_state = nullptr;
+}
+
 void create(void* parent) {
   g_root = static_cast<lv_obj_t*>(parent);
+  lv_obj_add_event_cb(g_root, on_deleted, LV_EVENT_DELETE, nullptr);
   g_cells[0][0] = make_cell(0, 0, ICON_CPU, "CPU");
   g_cells[0][1] = make_cell(0, 1, ICON_THERMO, "Temp");
   g_cells[0][2] = make_cell(0, 2, ICON_FAN, "Fan");
@@ -188,7 +197,7 @@ void create(void* parent) {
   g_state_text[0] = 1;  // force the first render
   render_stats();
   render_state();
-  lv_timer_create(tick, 500, nullptr);
+  g_tick = lv_timer_create(tick, 500, nullptr);
 }
 
 }  // namespace
