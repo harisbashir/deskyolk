@@ -18,12 +18,13 @@
 #include "hal/display.h"
 #include "hal/touch_cal.h"
 #include "pages/pages.h"
-#include "pages/sovol/sovol_view.h"
+#include "pages/klipper/klipper_view.h"
 #include "protocol.h"
 #include "services/bambu.h"
 #include "services/companion_link.h"
 #include "services/env.h"
 #include "services/moonraker.h"
+#include "services/printers.h"
 #include "services/ota.h"
 #include "services/settings.h"
 #include "services/wifi_setup.h"
@@ -93,7 +94,7 @@ void touch_cal_clear() {}
 // ---- services that need a network ----
 namespace {
 LinkState g_link{};
-SovolState g_sovol{};
+KlipperState g_klipper[kMaxPrinters]{};
 WifiState g_wifi{true, false, -52, 0};
 }  // namespace
 void companion_link_begin() {}
@@ -106,15 +107,23 @@ void companion_link_drop_session() {}
 void moonraker_begin() {}
 void moonraker_loop() {}
 void moonraker_reconfigure() {}
-const SovolState& moonraker_state() { return g_sovol; }
-bool moonraker_call(const char*, const char*) { return true; }
-bool moonraker_gcode(const char*) { return true; }
-void moonraker_list_files(void (*cb)(const FileEntry*, size_t)) {
+void moonraker_drop_callbacks() {}
+const KlipperState& moonraker_state(int slot) { return g_klipper[slot >= 0 && slot < kMaxPrinters ? slot : 0]; }
+uint32_t moonraker_generation(int) { return 1; }
+void moonraker_debug_set(int slot, const PrinterState& p) {
+  if (slot < 0 || slot >= kMaxPrinters) return;
+  g_klipper[slot].configured = true;
+  g_klipper[slot].printer = p;
+  printers_publish(slot);
+}
+bool moonraker_call(int, const char*, const char*) { return true; }
+bool moonraker_gcode(int, const char*) { return true; }
+void moonraker_list_files(int, void (*cb)(const FileEntry*, size_t)) {
   static FileEntry files[] = {{"benchy.gcode", 0, 2460}, {"cable_clip_x4.gcode", 0, 1980},
                               {"desk_stand_v3.gcode", 0, 15120}, {"calibration_cube.gcode", 0, 1260}};
   cb(files, 4);
 }
-void moonraker_list_macros(void (*cb)(const char* const*, size_t)) {
+void moonraker_list_macros(int, void (*cb)(const char* const*, size_t)) {
   static const char* const m[] = {"LOAD_FILAMENT", "UNLOAD_FILAMENT", "PURGE_LINE", "BED_MESH_CALIBRATE"};
   cb(m, 4);
 }
@@ -147,11 +156,6 @@ void snap(const char* page, const char* name) {
 }
 
 void link_state(Topic, const void* p, void*) { g_link = *static_cast<const LinkState*>(p); }
-void sovol_state(Topic, const void* p, void*) {
-  // Keep what the view needs (temps etc.) that the demo leaves blank.
-  g_sovol = *static_cast<const SovolState*>(p);
-}
-
 void publish_extras() {
   AppList apps{};
   const char* names[] = {"Browser", "Mail", "Terminal", "Editor", "Files", "Games"};
@@ -180,8 +184,7 @@ void publish_extras() {
   ImageReady art{7};
   bus_publish(Topic::MediaArt, &art);
 
-  SovolState sv = g_sovol;
-  PrinterState& p = sv.printer;
+  PrinterState p = g_klipper[0].printer;
   p.phase = PrintPhase::Printing;
   p.progress = 0.42f;
   p.elapsed_s = 1820;
@@ -201,7 +204,7 @@ void publish_extras() {
   p.klippy = 1;
   p.print_state = static_cast<uint8_t>(PrintPhase::Printing);
   snprintf(p.filename, sizeof p.filename, "benchy.gcode");
-  bus_publish(Topic::Sovol, &sv);
+  moonraker_debug_set(0, p);
 
   BambuState b{};
   bambu_reset(b);
@@ -216,7 +219,7 @@ void publish_extras() {
   b.bed_target = 65;
   b.ams_color = 0xFFE8A33D;
   snprintf(b.filename, sizeof b.filename, "planter.3mf");
-  bambu_set(b);
+  bambu_set(1, b);
 }
 
 void wifi_setup_screen() {
@@ -263,7 +266,6 @@ int main() {
   shell_set_rail_hold(device_sheet_show);
   pair_sheet_init();
   bus_subscribe(Topic::Link, link_state, nullptr);
-  bus_subscribe(Topic::Sovol, sovol_state, nullptr);
 
   wifi_setup_screen();
 
@@ -275,8 +277,8 @@ int main() {
   snap("apps", "apps");
   snap("music", "music");
   snap("printers", "printers");
-  sovol_view_open();
-  snap(nullptr, "sovol");
+  klipper_view_open(0);
+  snap(nullptr, "klipper");
   shell_pop();
 
   LinkState pairing{};

@@ -3,7 +3,7 @@
 // their state to it through a queue first).
 #include <cstdint>
 
-enum class Topic : uint8_t { PcStats, Media, MediaArt, Apps, AppIcon, Sovol, Bambu, Link, Wifi, Env, PcCtl, Count };
+enum class Topic : uint8_t { PcStats, Media, MediaArt, Apps, AppIcon, Printer, Link, Wifi, Env, PcCtl, Count };
 
 using Subscriber = void (*)(Topic, const void* payload, void* ctx);
 

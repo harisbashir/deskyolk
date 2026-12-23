@@ -8,6 +8,26 @@ namespace DeskYolk.Core;
 /// <param name="IconPath">Optional image (.png, .ico, .exe) to use instead of the icon found for Target.</param>
 public sealed record AppEntry(string Name, string Target, string? Args, string? IconPath = null);
 
+/// <summary>A printer on the board's Printers page.</summary>
+public sealed class PrinterEntry
+{
+    public const string Klipper = "klipper", Bambu = "bambu", OctoPrint = "octoprint";
+
+    /// <summary>Stable id; the secret store keys Klipper API keys by it.</summary>
+    public Guid Id { get; set; } = Guid.NewGuid();
+    /// <summary><see cref="Klipper"/>, <see cref="Bambu"/> or <see cref="OctoPrint"/> (not supported yet).</summary>
+    public string Kind { get; set; } = Klipper;
+    public string Name { get; set; } = "";
+    /// <summary>Klipper: Moonraker's address.</summary>
+    public string? Url { get; set; }
+    /// <summary>Bambu: the serial of a printer on the signed-in account.</summary>
+    public string? Serial { get; set; }
+    /// <summary>Klipper: optional Moonraker API key. Kept out of config.json; the app persists it in its secret store.</summary>
+    [JsonIgnore] public string? Key { get; set; }
+
+    public PrinterEntry Clone() => (PrinterEntry)MemberwiseClone();
+}
+
 /// <summary>
 /// Companion settings, stored as JSON. Holds no secrets: the Bambu tokens, the Moonraker key and the
 /// pairing key live in their own DPAPI-protected files.
@@ -15,6 +35,9 @@ public sealed record AppEntry(string Name, string Target, string? Args, string? 
 public sealed class Config
 {
     public const int MaxApps = 6;
+    public const int MaxPrinters = 6;
+    /// <summary>The board keeps names up to 23 bytes.</summary>
+    public const int MaxPrinterName = 23;
 
     public static string DefaultPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskYolk", "config.json");
@@ -22,13 +45,16 @@ public sealed class Config
     public List<AppEntry> Apps { get; set; } = DefaultApps();
     /// <summary>Host or host:port used when deskyolk.local does not resolve.</summary>
     public string? ManualAddress { get; set; }
-    public string? MoonrakerUrl { get; set; }
-    /// <summary>Kept out of config.json; the app persists it in its secret store.</summary>
-    [JsonIgnore] public string? MoonrakerKey { get; set; }
-    /// <summary>"global" or "china".</summary>
+    /// <summary>Up to <see cref="MaxPrinters"/>, in the board's order.</summary>
+    public List<PrinterEntry> Printers { get; set; } = [];
+    /// <summary>Bambu Lab account region: "global" or "china".</summary>
     public string BambuRegion { get; set; } = "global";
-    /// <summary>The A1 mini shown on the board; picked after Bambu sign-in.</summary>
-    public string? BambuSerial { get; set; }
+    /// <summary>Before 0.4: the one Klipper printer. Read once and moved into <see cref="Printers"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? MoonrakerUrl { get; set; }
+    /// <summary>Before 0.4: the one Bambu printer. Read once and moved into <see cref="Printers"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? BambuSerial { get; set; }
+    /// <summary>Load moved pre-0.4 printer settings into <see cref="Printers"/>: save soon so the new ids stick.</summary>
+    [JsonIgnore] public bool Migrated { get; private set; }
     /// <summary>Board backlight, 0–255.</summary>
     public byte Brightness { get; set; } = 200;
     /// <summary>Seconds without touch before the board dims; 0 = never.</summary>
@@ -74,13 +100,36 @@ public sealed class Config
             c.HomeActions = DefaultHomeActions();
         c.City ??= "";
         c.Apps = (c.Apps ?? []).Where(a => a is not null && !string.IsNullOrWhiteSpace(a.Target)).Take(MaxApps).ToList();
+        c.Printers = (c.Printers ?? []).Where(p => p is not null && !string.IsNullOrWhiteSpace(p.Kind)).Take(MaxPrinters).ToList();
+        foreach (var p in c.Printers)
+        {
+            if (p.Id == Guid.Empty) p.Id = Guid.NewGuid();
+            p.Name ??= "";
+        }
+        c.MigrateLegacyPrinters();
         return c;
+    }
+
+    /// <summary>Moves the pre-0.4 single Klipper URL and Bambu serial into <see cref="Printers"/>.</summary>
+    void MigrateLegacyPrinters()
+    {
+        if (Printers.Count == 0 && (!string.IsNullOrWhiteSpace(MoonrakerUrl) || !string.IsNullOrWhiteSpace(BambuSerial)))
+        {
+            Migrated = true;
+            if (!string.IsNullOrWhiteSpace(MoonrakerUrl))
+                Printers.Add(new PrinterEntry { Kind = PrinterEntry.Klipper, Name = "Klipper", Url = MoonrakerUrl.Trim() });
+            if (!string.IsNullOrWhiteSpace(BambuSerial))
+                Printers.Add(new PrinterEntry { Kind = PrinterEntry.Bambu, Name = "Bambu", Serial = BambuSerial.Trim() });
+        }
+        MoonrakerUrl = null;
+        BambuSerial = null;
     }
 
     /// <summary>Writes settings atomically (temp file, then replace).</summary>
     public void Save(string path)
     {
         if (Apps.Count > MaxApps) Apps = Apps.Take(MaxApps).ToList();
+        if (Printers.Count > MaxPrinters) Printers = Printers.Take(MaxPrinters).ToList();
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         var tmp = path + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(this, Json));

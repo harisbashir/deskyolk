@@ -46,7 +46,12 @@ sealed class TrayApp : ApplicationContext
     {
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         Config = Config.Load(_configPath);
-        Config.MoonrakerKey = _secrets.MoonrakerKey;
+        _secrets.Load(Config.Printers);
+        if (Config.Migrated)  // pin the new printer ids, which the stored keys are now filed under
+        {
+            try { Config.Save(_configPath); _secrets.Save(Config.Printers); }
+            catch (Exception) { }  // the tray isn't up yet; the next settings save tries again
+        }
         Bambu = NewBambu(Config.BambuRegion);
         _bambuClient = new BambuClient(() => new MqttNetBambu(), BambuLoginNow, TimeProvider.System);
         Updater = new Updater(Http);
@@ -266,15 +271,20 @@ sealed class TrayApp : ApplicationContext
 
     public async Task SettingsSavedAsync(bool addressChanged)
     {
+        SaveSettingsFiles();
+        _bambuClient.Reconfigure();  // signed out, or different printers
+        if (addressChanged) _conn.Reconnect();
+        else if (_engine is not null) await _engine.SettingsChangedAsync();
+    }
+
+    void SaveSettingsFiles()
+    {
         try
         {
             Config.Save(_configPath);
-            _secrets.MoonrakerKey = Config.MoonrakerKey;
+            _secrets.Save(Config.Printers);
         }
         catch (Exception e) { Notify($"Couldn't save settings: {e.Message}"); }
-        _bambuClient.Reconfigure();  // signed out, or a different printer
-        if (addressChanged) _conn.Reconnect();
-        else if (_engine is not null) await _engine.SettingsChangedAsync();
     }
 
     /// <summary>Call after the weather city or units change.</summary>
@@ -283,15 +293,22 @@ sealed class TrayApp : ApplicationContext
     /// <summary>Call after signing in to Bambu Lab.</summary>
     public void BambuSignedIn() => _bambuClient.Reconfigure();
 
-    /// <summary>The printer picked in Settings and the current tokens; an empty token means signed out.</summary>
+    /// <summary>The Bambu printers picked in Settings and the current tokens; an empty token means signed out.</summary>
     BambuLogin? BambuLoginNow()
     {
-        if (Config.BambuSerial is not { Length: > 0 } serial) return null;
+        var serials = BambuSerials();
+        if (serials.Count == 0) return null;
         BambuTokens? t = null;
         try { t = Bambu.Tokens; }
         catch (Exception) { }
-        return new BambuLogin(t?.Uid ?? "", t?.Access ?? "", serial, Config.BambuRegion);
+        return new BambuLogin(t?.Uid ?? "", t?.Access ?? "", serials, Config.BambuRegion);
     }
+
+    List<string> BambuSerials() => Config.Printers.ToArray()  // Settings swaps the list on the UI thread
+        .Where(p => p.Kind == PrinterEntry.Bambu && !string.IsNullOrWhiteSpace(p.Serial))
+        .Select(p => p.Serial!.Trim())
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToList();
 
     public void UseBambuRegion(string region)
     {
@@ -307,7 +324,7 @@ sealed class TrayApp : ApplicationContext
         auth.SignInNeeded += () => Post(() =>
         {
             _bambuClient.Reconfigure();
-            if (Config.BambuSerial is not null)
+            if (Config.Printers.Any(p => p.Kind == PrinterEntry.Bambu))
                 Notify("Bambu Lab signed you out. Open Settings › Printers to sign in again.");
         });
         return auth;

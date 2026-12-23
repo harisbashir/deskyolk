@@ -10,7 +10,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>DeskYolk</AssemblyName>
     <RootNamespace>DeskYolk.Companion</RootNamespace>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <ApplicationIcon>..\..\assets\deskyolk.ico</ApplicationIcon>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>

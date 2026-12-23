@@ -5,7 +5,7 @@
 #include <strings.h>
 
 #include "format.h"
-#include "pages/sovol/sovol_view.h"
+#include "pages/klipper/klipper_view.h"
 #include "ui/theme.h"
 #include "ui/widgets/stepper.h"
 
@@ -20,11 +20,12 @@ lv_obj_t* g_bed_now = nullptr;
 lv_obj_t* g_presets = nullptr;
 lv_obj_t* g_loading = nullptr;
 
-// Macro list survives tab switches; fetched once per view session.
+// Macro list survives tab switches; fetched once per printer.
 char g_preset_names[kMaxPresets][kNameLen];
 int g_preset_count = 0;
 bool g_has_cooldown = false;
-bool g_macros_loaded = false;
+int g_macros_slot = -1;  // printer the presets above belong to
+bool macros_loaded() { return g_macros_slot == sv_slot(); }
 
 void set_heater(const char* heater, float v) {
   char g[80];
@@ -65,7 +66,7 @@ void on_macros(const char* const* names, size_t n) {
       strlcpy(g_preset_names[g_preset_count++], names[i], kNameLen);
     }
   }
-  g_macros_loaded = true;
+  g_macros_slot = sv_slot();
   build_presets();
 }
 
@@ -93,15 +94,15 @@ void create(lv_obj_t* body) {
   lv_obj_set_style_pad_column(g_presets, theme::kGap, 0);
   lv_obj_set_style_pad_row(g_presets, theme::kGap, 0);
   lv_obj_remove_flag(g_presets, LV_OBJ_FLAG_SCROLLABLE);
-  if (g_macros_loaded) {
+  if (macros_loaded()) {
     build_presets();
   } else {
     g_loading = sv_label(g_presets, &db_font_caption, theme::secondary(), "Loading presets…");
-    moonraker_list_macros(on_macros);
+    sv_list_macros(on_macros);
   }
 }
 
-void update(const SovolState& s) {
+void update(const KlipperState& s) {
   if (!g_nozzle) return;
   const PrinterState& p = s.printer;
   char buf[32], t[12];
@@ -114,11 +115,11 @@ void update(const SovolState& s) {
   stepper_set(g_nozzle, p.nozzle_target);
   stepper_set(g_bed, p.bed_target);
   // Macro list failed to arrive (offline at open): try again once Klipper is ready.
-  if (!g_macros_loaded && g_loading && canCommand(p).ok) {
+  if (!macros_loaded() && g_loading && canCommand(p).ok) {
     static uint32_t last = 0;
     if (lv_tick_elaps(last) > 10000) {
       last = lv_tick_get();
-      moonraker_list_macros(on_macros);
+      sv_list_macros(on_macros);
     }
   }
 }
@@ -126,4 +127,4 @@ void update(const SovolState& s) {
 void destroy() { g_nozzle = g_nozzle_now = g_bed = g_bed_now = g_presets = g_loading = nullptr; }
 }  // namespace
 
-const SovolTab kTabTemps{"Temps", create, update, destroy};
+const KlipperTab kTabTemps{"Temps", create, update, destroy};

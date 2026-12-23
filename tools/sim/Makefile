@@ -5,9 +5,9 @@ JSON    ?= $(FW)/.pio/libdeps/native/ArduinoJson/src
 BUILD   := build
 
 FW_SRC  := $(wildcard $(FW)/src/ui/*.cpp $(FW)/src/ui/widgets/*.cpp $(FW)/src/ui/fonts/*.c \
-             $(FW)/src/pages/*.cpp $(FW)/src/pages/sovol/*.cpp $(FW)/lib/core/*.cpp) \
+             $(FW)/src/pages/*.cpp $(FW)/src/pages/klipper/*.cpp $(FW)/lib/core/*.cpp) \
            $(FW)/src/debug/debug_tools.cpp $(FW)/src/hal/backlight.cpp \
-           $(addprefix $(FW)/src/services/,env.cpp settings.cpp goal_timers.cpp bambu.cpp pc_ctl.cpp)
+           $(addprefix $(FW)/src/services/,env.cpp settings.cpp goal_timers.cpp bambu.cpp pc_ctl.cpp printers.cpp)
 LV_SRC  := $(shell find $(LVGL)/src -name '*.c')
 SRCS    := sim.cpp $(FW_SRC) $(LV_SRC)
 OBJS    := $(patsubst %,$(BUILD)/%.o,$(subst ../,,$(SRCS)))

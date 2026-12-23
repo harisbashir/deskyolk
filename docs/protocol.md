@@ -150,9 +150,19 @@ stores for it (an empty string clears a field). Stored in NVS.
 
 ```json
 {"t":"config",
- "moonraker":{"url":"http://printer.local:7125","key":""},
+ "printers":[{"kind":"klipper","name":"Voron 2.4","url":"http://voron.local:7125","key":""},
+             {"kind":"bambu","name":"P1S"}],
+ "moonraker":{"url":"http://voron.local:7125","key":""},
  "display":{"brightness":200,"idle_dim_s":120}}
 ```
+
+`printers` is the whole list, up to 6, in the board's order; slot N is the
+Nth entry. `kind` is `klipper`, `bambu` or `octoprint` (shown as not
+supported yet); `name` is up to 23 bytes; `url` and `key` are sent only for
+Klipper printers. When `printers` is present the board ignores `moonraker`.
+The companion still sends `moonraker` with the first Klipper printer (empty
+strings when there is none) so boards before 0.4, which know only that
+group, keep one Klipper printer working.
 
 `brightness` 0–255, `idle_dim_s` 0 = never dim. Bambu Lab sign-in details
 never reach the board: the companion talks to Bambu's cloud and sends only
@@ -161,13 +171,16 @@ the printer status (below).
 ### bambu (on connect and on change)
 
 ```json
-{"t":"bambu","phase":"printing","file":"Cable clip v2","pct":42,"remain_min":73,
+{"t":"bambu","slot":1,"phase":"printing","file":"Cable clip v2","pct":42,"remain_min":73,
  "layer":57,"layers":210,"nozzle":219.94,"nozzle_target":220,"bed":64.97,
  "bed_target":65,"color":"#00AE42","error":"HMS 0700_8000_0002_0001",
  "token_expired":false}
 ```
 
-`phase` is one of `not_set_up`, `offline`, `idle`, `preparing`, `printing`,
+`slot` is the Bambu printer's place in the `printers` list; the companion
+sends one message per Bambu slot. A message without `slot` goes to the first
+Bambu slot (pre-0.4 companions); one naming a slot that isn't Bambu is
+ignored. `phase` is one of `not_set_up`, `offline`, `idle`, `preparing`, `printing`,
 `paused`, `finished`, `failed`; a missing phase means `not_set_up` and an
 unknown one `idle`. `color` is the active spool colour and is left out when
 there is no spool. `token_expired` asks the user to sign in again in the

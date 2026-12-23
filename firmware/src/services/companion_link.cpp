@@ -20,7 +20,7 @@
 #include "services/env.h"
 #include "services/pc_ctl.h"
 #include "debug/debug_tools.h"
-#include "services/moonraker.h"
+#include "services/printers.h"
 #include "services/ota.h"
 #include "services/settings.h"
 
@@ -200,14 +200,7 @@ void authenticate(const char* reply) {
 
 void apply_config(const ConfigMsg& c) {
   Settings& s = settings();
-  if (c.has_moonraker) {
-    memcpy(s.moonraker_url, c.moonraker_url, sizeof s.moonraker_url);
-    memcpy(s.moonraker_key, c.moonraker_key, sizeof s.moonraker_key);
-  }
-  if (c.has_moonraker) {
-    settings_save();
-    moonraker_reconfigure();
-  }
+  if (c.has_printers) printers_set(c.printers);
   if (c.has_brightness) {
     s.brightness = c.brightness;
     backlight_set_level(c.brightness);
@@ -276,7 +269,9 @@ void handle_text(const char* json, size_t len) {
     case MsgType::Media: bus_publish(Topic::Media, &g_msg.media); break;
     case MsgType::Apps: bus_publish(Topic::Apps, &g_msg.apps); break;
     case MsgType::Config: apply_config(g_msg.config); break;
-    case MsgType::Bambu: bambu_set(g_msg.bambu); break;
+    case MsgType::Bambu:
+      if (g_msg.slot >= -1) bambu_set(g_msg.slot, g_msg.bambu);
+      break;
     case MsgType::Env: env_set(g_msg.env); break;
     case MsgType::PcCtl: pc_ctl_set(g_msg.pcctl); break;
     case MsgType::OtaBegin:

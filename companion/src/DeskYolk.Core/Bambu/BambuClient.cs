@@ -2,15 +2,19 @@ using DeskYolk.Protocol;
 
 namespace DeskYolk.Core.Bambu;
 
-/// <summary>What the client needs to reach the printer. Region is "global" or "china"; an empty token means signed out.</summary>
-public sealed record BambuLogin(string Uid, string AccessToken, string Serial, string Region);
+/// <summary>
+/// What the client needs to reach the account's printers. Region is "global" or "china"; an empty token
+/// means signed out. Serials are the printers to watch.
+/// </summary>
+public sealed record BambuLogin(string Uid, string AccessToken, IReadOnlyList<string> Serials, string Region);
 
 public enum MqttConnectResult { Ok, AuthFailed, Failed }
 
 /// <summary>One MQTT session over TLS to Bambu's broker; a new one is made for every attempt.</summary>
 public interface IBambuMqtt : IAsyncDisposable
 {
-    event Action<string>? Message;
+    /// <summary>A message arrived: its topic and payload.</summary>
+    event Action<string, string>? Message;
     /// <summary>Raised when an established session drops.</summary>
     event Action? Disconnected;
     Task<MqttConnectResult> ConnectAsync(string host, string username, string password, CancellationToken ct);
@@ -20,13 +24,15 @@ public interface IBambuMqtt : IAsyncDisposable
 
 public interface IBambuSource
 {
-    BambuStatus Current { get; }
-    event Action<BambuStatus>? Changed;
+    /// <summary>The printer's status; <see cref="BambuStatus.NotSetUp"/> for a serial that isn't watched.</summary>
+    BambuStatus Status(string serial);
+    /// <summary>A watched printer's status changed: its serial and the new status.</summary>
+    event Action<string, BambuStatus>? Changed;
 }
 
 /// <summary>
-/// Watches the Bambu printer through Bambu's cloud broker (read-only): asks for a full report on connect
-/// and whenever the printer goes quiet, and calls it off when nobody answers.
+/// Watches the account's Bambu printers through Bambu's cloud broker (read-only), on one session: asks each
+/// for a full report on connect and whenever it goes quiet, and calls a printer off when it doesn't answer.
 /// </summary>
 public sealed class BambuClient : IBambuSource
 {
@@ -38,14 +44,19 @@ public sealed class BambuClient : IBambuSource
     static readonly TimeSpan Tick = TimeSpan.FromSeconds(1);
     const string Pushall = """{"pushing":{"sequence_id":"0","command":"pushall"}}""";
 
+    sealed class Printer
+    {
+        public readonly BambuModel Model = new();
+        public BambuStatus Current = BambuStatus.NotSetUp;
+        public DateTimeOffset? LastReport;
+    }
+
     readonly Func<IBambuMqtt> _mqtt;
     readonly Func<BambuLogin?> _login;
     readonly TimeProvider _time;
     readonly object _lock = new();
-    readonly BambuModel _model = new();
-    BambuStatus _current = BambuStatus.NotSetUp;
+    readonly Dictionary<string, Printer> _printers = new(StringComparer.Ordinal);
     TaskCompletionSource _wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    DateTimeOffset? _lastReport;
 
     public BambuClient(Func<IBambuMqtt> mqtt, Func<BambuLogin?> login, TimeProvider time)
     {
@@ -54,11 +65,14 @@ public sealed class BambuClient : IBambuSource
         _time = time;
     }
 
-    public event Action<BambuStatus>? Changed;
+    public event Action<string, BambuStatus>? Changed;
 
-    public BambuStatus Current { get { lock (_lock) return _current; } }
+    public BambuStatus Status(string serial)
+    {
+        lock (_lock) return _printers.TryGetValue(serial, out var p) ? p.Current : BambuStatus.NotSetUp;
+    }
 
-    /// <summary>Call after sign-in, sign-out, a token refresh or a different printer.</summary>
+    /// <summary>Call after sign-in, sign-out, a token refresh or a change to the printers.</summary>
     public void Reconfigure()
     {
         lock (_lock) _wake.TrySetResult();
@@ -72,31 +86,32 @@ public sealed class BambuClient : IBambuSource
             while (!ct.IsCancellationRequested)
             {
                 TakeWake();
-                if (_login() is not { } login || string.IsNullOrEmpty(login.Serial))
+                var login = _login();
+                var serials = Watch(login);
+                if (login is null || serials.Count == 0)
                 {
-                    Update(m => m.Reset());
                     await WaitAsync(Timeout.InfiniteTimeSpan, null, ct).ConfigureAwait(false);
                     continue;
                 }
                 if (string.IsNullOrEmpty(login.AccessToken))
                 {
-                    // A printer is picked but Bambu signed us out: say so until there is a token again.
-                    Update(m => { m.SetOffline(); m.SetTokenExpired(true); });
+                    // Printers are picked but Bambu signed us out: say so until there is a token again.
+                    UpdateAll(m => { m.SetOffline(); m.SetTokenExpired(true); });
                     await WaitAsync(Timeout.InfiniteTimeSpan, null, ct).ConfigureAwait(false);
                     continue;
                 }
-                if (Current.Phase == BambuPhase.NotSetUp) Update(m => m.SetOffline());
+                UpdateAll(m => { if (m.Status.Phase == BambuPhase.NotSetUp) m.SetOffline(); });
 
-                var result = await SessionAsync(login, ct).ConfigureAwait(false);
+                var result = await SessionAsync(login, serials, ct).ConfigureAwait(false);
                 if (result == Outcome.Reconfigured) { retry = RetryMin; continue; }
                 if (result == Outcome.AuthFailed)
                 {
-                    Update(m => { m.SetOffline(); m.SetTokenExpired(true); });
+                    UpdateAll(m => { m.SetOffline(); m.SetTokenExpired(true); });
                     await WaitAsync(RetryMax, null, ct).ConfigureAwait(false);
                     continue;
                 }
                 if (result == Outcome.Dropped) retry = RetryMin;  // it was up: start the backoff over
-                Update(m => { var expired = m.Status.TokenExpired; m.SetOffline(); m.SetTokenExpired(expired); });
+                UpdateAll(m => { var expired = m.Status.TokenExpired; m.SetOffline(); m.SetTokenExpired(expired); });
                 await WaitAsync(retry, null, ct).ConfigureAwait(false);
                 retry = retry * 2 > RetryMax ? RetryMax : retry * 2;
             }
@@ -104,9 +119,24 @@ public sealed class BambuClient : IBambuSource
         catch (OperationCanceledException) { }
     }
 
+    /// <summary>Makes the watched set match the login's serials; dropped printers go back to not set up.</summary>
+    List<string> Watch(BambuLogin? login)
+    {
+        var serials = (login?.Serials ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).ToList();
+        List<string> dropped;
+        lock (_lock)
+        {
+            dropped = _printers.Keys.Where(k => !serials.Contains(k)).ToList();
+            foreach (var k in dropped) _printers.Remove(k);
+            foreach (var k in serials) _printers.TryAdd(k, new Printer());
+        }
+        foreach (var k in dropped) Changed?.Invoke(k, BambuStatus.NotSetUp);
+        return serials;
+    }
+
     enum Outcome { Failed, AuthFailed, Dropped, Reconfigured }
 
-    async Task<Outcome> SessionAsync(BambuLogin login, CancellationToken ct)
+    async Task<Outcome> SessionAsync(BambuLogin login, List<string> serials, CancellationToken ct)
     {
         var dropped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var mqtt = _mqtt();
@@ -120,32 +150,38 @@ public sealed class BambuClient : IBambuSource
             if (r == MqttConnectResult.AuthFailed) return Outcome.AuthFailed;
             if (r != MqttConnectResult.Ok) return Outcome.Failed;
 
-            lock (_lock) _lastReport = null;
-            Update(m => m.SetTokenExpired(false));
-            var request = $"device/{login.Serial}/request";
-            await mqtt.SubscribeAsync($"device/{login.Serial}/report", ct).ConfigureAwait(false);
-            var lastPushall = _time.GetUtcNow();
-            DateTimeOffset? awaiting = lastPushall;  // a full report we're waiting on
-            await mqtt.PublishAsync(request, Pushall, ct).ConfigureAwait(false);
+            lock (_lock)
+                foreach (var p in _printers.Values) p.LastReport = null;
+            UpdateAll(m => m.SetTokenExpired(false));
+            var start = _time.GetUtcNow();
+            var lastPushall = serials.ToDictionary(s => s, _ => start);
+            var awaiting = serials.ToDictionary(s => s, _ => (DateTimeOffset?)start);  // full reports we're waiting on
+            foreach (var serial in serials)
+                await mqtt.SubscribeAsync($"device/{serial}/report", ct).ConfigureAwait(false);
+            foreach (var serial in serials)
+                await mqtt.PublishAsync($"device/{serial}/request", Pushall, ct).ConfigureAwait(false);
 
             while (true)
             {
                 if (await WaitAsync(Tick, dropped.Task, ct).ConfigureAwait(false) is { } woke)
                     return woke == dropped.Task ? Outcome.Dropped : Outcome.Reconfigured;
                 var now = _time.GetUtcNow();
-                DateTimeOffset? last;
-                lock (_lock) last = _lastReport;
-                if (awaiting is { } a && last >= a) awaiting = null;
-                if (awaiting is { } w && now - w >= Answer)
+                foreach (var serial in serials)
                 {
-                    awaiting = null;
-                    Update(m => m.SetOffline());  // the broker is up but the printer didn't answer
-                }
-                if ((last is null || now - last >= Quiet) && now - lastPushall >= PushallEvery)
-                {
-                    lastPushall = now;
-                    awaiting ??= now;
-                    await mqtt.PublishAsync(request, Pushall, ct).ConfigureAwait(false);
+                    DateTimeOffset? last;
+                    lock (_lock) last = _printers.TryGetValue(serial, out var p) ? p.LastReport : null;
+                    if (awaiting[serial] is { } a && last >= a) awaiting[serial] = null;
+                    if (awaiting[serial] is { } w && now - w >= Answer)
+                    {
+                        awaiting[serial] = null;
+                        Update(serial, m => m.SetOffline());  // the broker is up but the printer didn't answer
+                    }
+                    if ((last is null || now - last >= Quiet) && now - lastPushall[serial] >= PushallEvery)
+                    {
+                        lastPushall[serial] = now;
+                        awaiting[serial] ??= now;
+                        await mqtt.PublishAsync($"device/{serial}/request", Pushall, ct).ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -160,23 +196,43 @@ public sealed class BambuClient : IBambuSource
     static string Host(string region) =>
         string.Equals(region, "china", StringComparison.OrdinalIgnoreCase) ? "cn.mqtt.bambulab.com" : "us.mqtt.bambulab.com";
 
-    void OnMessage(string json)
+    /// <summary>"device/{serial}/report" → the serial, or null.</summary>
+    static string? SerialOf(string topic)
     {
-        lock (_lock) _lastReport = _time.GetUtcNow();
-        Update(m => m.Merge(json));
+        var parts = topic.Split('/');
+        return parts is ["device", { Length: > 0 } serial, "report"] ? serial : null;
     }
 
-    void Update(Action<BambuModel> change)
+    void OnMessage(string topic, string json)
+    {
+        if (SerialOf(topic) is not { } serial) return;
+        lock (_lock)
+        {
+            if (!_printers.TryGetValue(serial, out var p)) return;
+            p.LastReport = _time.GetUtcNow();
+        }
+        Update(serial, m => m.Merge(json));
+    }
+
+    void Update(string serial, Action<BambuModel> change)
     {
         BambuStatus now;
         lock (_lock)
         {
-            change(_model);
-            now = _model.Status;
-            if (now == _current) return;
-            _current = now;
+            if (!_printers.TryGetValue(serial, out var p)) return;
+            change(p.Model);
+            now = p.Model.Status;
+            if (now == p.Current) return;
+            p.Current = now;
         }
-        Changed?.Invoke(now);
+        Changed?.Invoke(serial, now);
+    }
+
+    void UpdateAll(Action<BambuModel> change)
+    {
+        List<string> serials;
+        lock (_lock) serials = _printers.Keys.ToList();
+        foreach (var s in serials) Update(s, change);
     }
 
     void TakeWake()

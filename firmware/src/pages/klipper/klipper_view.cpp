@@ -1,9 +1,10 @@
-#include "pages/sovol/sovol_view.h"
+#include "pages/klipper/klipper_view.h"
 
 #include <cstdio>
 #include <cstring>
 
 #include "bus.h"
+#include "services/printers.h"
 #include "ui/shell.h"
 #include "ui/theme.h"
 #include "ui/widgets/banner.h"
@@ -13,11 +14,14 @@
 
 namespace {
 
-const SovolTab* const kTabs[] = {&kTabStatus, &kTabTemps, &kTabMove, &kTabMacros, &kTabFiles};
+const KlipperTab* const kTabs[] = {&kTabStatus, &kTabTemps, &kTabMove, &kTabMacros, &kTabFiles};
 constexpr int kTabCount = sizeof kTabs / sizeof kTabs[0];
 constexpr int kHeaderH = 40, kSegH = 40, kBodyY = kHeaderH + kSegH + 8;
 
+int g_slot = 0;      // the printer this view controls…
+uint32_t g_gen = 0;  // …identified by its generation: another printer in the slot closes the view
 lv_obj_t* g_view = nullptr;
+lv_obj_t* g_title = nullptr;
 lv_obj_t* g_menu = nullptr;  // ⋯ popover backdrop on the top layer
 lv_obj_t* g_segs[kTabCount] = {};
 lv_obj_t* g_body = nullptr;
@@ -36,9 +40,18 @@ void close_menu() {
 
 void on_back(lv_event_t*) { shell_pop(); }
 
+// The printer's name, up to 150 px; a content-sized LONG_DOT label collapses, so size it.
+void set_title() {
+  const char* name = printers().slots[g_slot].name;
+  lv_point_t sz;
+  lv_text_get_size(&sz, name, &db_font_body, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  lv_obj_set_size(g_title, sz.x < 150 ? sz.x + 1 : 150, lv_font_get_line_height(&db_font_body));
+  lv_label_set_text(g_title, name);
+}
+
 // Works in any Klipper state (that's when it's needed), so only the link is checked.
 void on_estop(void*) {
-  if (moonraker_call("printer.emergency_stop", "{}")) {
+  if (sv_call("printer.emergency_stop", "{}")) {
     banner_show("Emergency stop sent", theme::destructive(), 5000);
   } else {
     banner_show("Printer isn't connected", theme::destructive(), 4000);
@@ -46,7 +59,7 @@ void on_estop(void*) {
 }
 
 void on_restart_confirmed(void*) {
-  if (!moonraker_call("printer.firmware_restart", "{}")) banner_show("Printer isn't connected", theme::destructive(), 4000);
+  if (!sv_call("printer.firmware_restart", "{}")) banner_show("Printer isn't connected", theme::destructive(), 4000);
 }
 
 void on_restart(lv_event_t*) {
@@ -87,23 +100,23 @@ void on_seg(lv_event_t* e) { select_tab(static_cast<int>(reinterpret_cast<intptr
 void on_view_deleted(lv_event_t*) {
   if (g_tab >= 0) kTabs[g_tab]->destroy();
   close_menu();
-  g_view = g_body = g_state = nullptr;
+  g_view = g_body = g_state = g_title = nullptr;
   memset(g_segs, 0, sizeof g_segs);
   g_tab = -1;
   g_state_kind = -1;
   banner_hide();
 }
 
-void update_state_view(const SovolState& s) {
+void update_state_view(const KlipperState& s) {
   ViewState kind = ViewState::Live;
   char text[96] = "";
   const PrinterState& p = s.printer;
   if (!s.configured) {
     kind = ViewState::Unavailable;
-    snprintf(text, sizeof text, "Add the Sovol's address in DeskYolk on your PC.");
+    snprintf(text, sizeof text, "Add the printer's address in DeskYolk on your PC.");
   } else if (p.phase == PrintPhase::Offline) {
     kind = ViewState::Unavailable;
-    snprintf(text, sizeof text, "The Sovol is off or out of reach.\nCheck that it's powered on.");
+    snprintf(text, sizeof text, "The printer is off or out of reach.\nCheck that it's powered on.");
   } else if (p.phase == PrintPhase::Startup) {
     kind = ViewState::Connecting;
     snprintf(text, sizeof text, "Klipper is starting…");
@@ -117,14 +130,37 @@ void update_state_view(const SovolState& s) {
   state_view_set(g_state, kind, text);
 }
 
-void render(const SovolState& s) {
+void render(const KlipperState& s) {
   if (!g_view) return;
   update_state_view(s);
   if (g_tab >= 0) kTabs[g_tab]->update(s);
 }
 
-void on_sovol(Topic, const void* payload, void*) {
-  const auto& s = *static_cast<const SovolState*>(payload);
+bool slot_is_klipper() {
+  const PrinterList& l = printers();
+  return g_slot < l.count && l.slots[g_slot].kind == PrinterKind::Klipper;
+}
+
+// Still the printer the view was opened for (not merely a Klipper printer in the same slot).
+bool same_printer() { return slot_is_klipper() && moonraker_generation(g_slot) == g_gen; }
+
+void on_printer(Topic, const void* payload, void*) {
+  const uint8_t slot = static_cast<const PrinterEvent*>(payload)->slot;
+  if (!g_view) return;
+  if (slot == kAllPrinters) {
+    // The list changed under us. If the slot now holds another printer (reordered,
+    // readdressed, removed), leave: its files, macros and any open confirmation
+    // belong to the old one, and nothing here may act on the new one.
+    if (!same_printer()) {
+      confirm_sheet_dismiss();
+      shell_pop();
+      return;
+    }
+    set_title();
+  } else if (slot != g_slot) {
+    return;
+  }
+  const KlipperState& s = sv_state();
   if (s.banner_seq != g_banner_seen) {
     g_banner_seen = s.banner_seq;
     if (g_view && s.banner[0]) banner_show(s.banner, theme::destructive(), 8000);
@@ -148,7 +184,7 @@ void select_tab(int index) {
   g_tab = index;
   style_seg(index, true);
   kTabs[index]->create(g_body);
-  kTabs[index]->update(moonraker_state());
+  kTabs[index]->update(sv_state());
 }
 
 }  // namespace
@@ -225,15 +261,32 @@ bool sv_allowed(Verdict v) {
 }
 
 void sv_gcode(const char* script) {
-  if (!sv_allowed(canCommand(moonraker_state().printer))) return;
-  if (!moonraker_gcode(script)) banner_show("Printer isn't connected", theme::destructive(), 4000);
+  if (!same_printer()) return;
+  if (!sv_allowed(canCommand(sv_state().printer))) return;
+  if (!moonraker_gcode(g_slot, script)) banner_show("Printer isn't connected", theme::destructive(), 4000);
 }
 
-void sovol_view_init() { bus_subscribe(Topic::Sovol, on_sovol, nullptr); }
+int sv_slot() { return g_slot; }
+const KlipperState& sv_state() { return moonraker_state(g_slot); }
+bool sv_call(const char* method, const char* params_json) {
+  return same_printer() && moonraker_call(g_slot, method, params_json);
+}
+void sv_list_files(void (*cb)(const FileEntry*, size_t)) {
+  if (same_printer()) moonraker_list_files(g_slot, cb);
+}
+void sv_list_macros(void (*cb)(const char* const*, size_t)) {
+  if (same_printer()) moonraker_list_macros(g_slot, cb);
+}
 
-void sovol_view_open() {
+void klipper_view_init() { bus_subscribe(Topic::Printer, on_printer, nullptr); }
+
+void klipper_view_open(int slot) {
   if (g_view) return;
-  g_banner_seen = moonraker_state().banner_seq;  // only banners from now on
+  g_slot = slot;
+  if (!slot_is_klipper()) return;
+  g_gen = moonraker_generation(slot);
+  moonraker_drop_callbacks();  // a list still on its way for another printer
+  g_banner_seen = sv_state().banner_seq;  // only banners from now on
   g_view = lv_obj_create(shell_content());
   lv_obj_remove_style_all(g_view);
   lv_obj_remove_flag(g_view, LV_OBJ_FLAG_SCROLLABLE);
@@ -259,9 +312,11 @@ void sovol_view_open() {
   lv_obj_t* chev = lv_label_create(back);
   lv_obj_set_style_text_font(chev, &db_icons_20, 0);
   lv_label_set_text(chev, ICON_BACK);
-  lv_obj_t* bl = lv_label_create(back);
-  lv_obj_set_style_text_font(bl, &db_font_body, 0);
-  lv_label_set_text(bl, "Printers");
+  // The printer's name, so it's clear which one these controls drive.
+  g_title = lv_label_create(back);
+  lv_obj_set_style_text_font(g_title, &db_font_body, 0);
+  lv_label_set_long_mode(g_title, LV_LABEL_LONG_DOT);
+  set_title();
 
   // ⋯ (Firmware Restart) at the edge, hold-to-stop beside it: away from Back.
   lv_obj_t* more = sv_button(g_view, ICON_MORE, nullptr, theme::control(), on_more);
@@ -324,5 +379,5 @@ void sovol_view_open() {
   g_state_kind = -1;
 
   select_tab(0);
-  render(moonraker_state());
+  render(sv_state());
 }

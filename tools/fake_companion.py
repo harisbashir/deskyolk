@@ -20,6 +20,8 @@ Commands:
                              repeatedly; prints the board's free heap each cycle
 
 --moonraker URL sends a config message with the printer address after auth.
+--printer KIND:NAME[:URL] (repeatable, up to 6) sends a printer list instead;
+KIND is klipper or bambu, e.g. --printer klipper:Voron:http://voron.local.
 
 After any command the session stays open, sends stats once a second so the
 board keeps it, and prints commands from the board. Ctrl+C to quit.
@@ -356,7 +358,15 @@ async def run(args):
     if args.cmd == "ota":
         return await run_ota(link, args.firmware, args.corrupt)
 
-    if args.moonraker is not None:
+    if args.printer:
+        printers = []
+        for spec in args.printer[:6]:
+            kind, _, rest = spec.partition(":")
+            name, _, url = rest.partition(":")
+            printers.append({"kind": kind, "name": name or kind.title(), "url": url,
+                             "key": args.moonraker_key if kind == "klipper" else ""})
+        await link.send({"t": "config", "printers": printers})
+    elif args.moonraker is not None:
         await link.send({"t": "config", "moonraker": {"url": args.moonraker, "key": args.moonraker_key}})
 
     if args.cmd == "media":
@@ -403,6 +413,8 @@ def main():
     p.add_argument("--serial", help="use USB serial instead of Wi-Fi, e.g. /dev/ttyUSB0")
     p.add_argument("--moonraker", metavar="URL", help="after auth, send config with this Moonraker URL "
                    "(e.g. http://printer.local:7125; an empty string clears it)")
+    p.add_argument("--printer", action="append", metavar="KIND:NAME[:URL]",
+                   help="after auth, send this printer list (repeatable, up to 6; wins over --moonraker)")
     p.add_argument("--moonraker-key", default="", help="optional Moonraker API key")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("pair")

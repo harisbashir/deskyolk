@@ -27,12 +27,12 @@ sealed class SettingsForm : Form
     readonly List<AppEntry> _appList;
     readonly Button _addApp, _editApp, _removeApp, _upApp, _downApp;
     // Printers
-    readonly TextBox _moonUrl = Ui.Field(300, "http://192.168.1.50:7125");
-    readonly TextBox _moonKey = Ui.Field(300, "Only if Moonraker requires one");
-    readonly Label _moonStatus = Ui.Status();
+    readonly ListView _printers = new() { View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false, Width = 440, Height = 150, HeaderStyle = ColumnHeaderStyle.Nonclickable };
+    readonly List<PrinterEntry> _printerList;
+    readonly Button _addPrinter, _editPrinter, _removePrinter, _upPrinter, _downPrinter;
+    IReadOnlyList<BambuDevice> _bambuDevices = [];
     readonly Label _bambuStatus = Ui.Text("");
     readonly ComboBox _region = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
-    readonly ComboBox _printer = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
     readonly Button _signIn;
     readonly Label _bambuNote = Ui.Status();
     // Home
@@ -52,6 +52,7 @@ sealed class SettingsForm : Form
         _app = app;
         _config = app.Config;
         _appList = _config.Apps.Take(Config.MaxApps).ToList();
+        _printerList = _config.Printers.Take(Config.MaxPrinters).Select(p => p.Clone()).ToList();
 
         Text = "DeskYolk Settings";
         Icon = Brand.AppIcon;
@@ -67,6 +68,11 @@ sealed class SettingsForm : Form
         _removeApp = Ui.Button("Remove", (_, _) => { if (Selected >= 0) { _appList.RemoveAt(Selected); FillApps(-1); } });
         _upApp = Ui.Button("Move Up", (_, _) => MoveApp(-1));
         _downApp = Ui.Button("Move Down", (_, _) => MoveApp(1));
+        _addPrinter = Ui.Button("Add…", (_, _) => EditPrinter(-1));
+        _editPrinter = Ui.Button("Edit…", (_, _) => EditPrinter(SelectedPrinter));
+        _removePrinter = Ui.Button("Remove", (_, _) => { if (SelectedPrinter >= 0) { _printerList.RemoveAt(SelectedPrinter); FillPrinters(-1); } });
+        _upPrinter = Ui.Button("Move Up", (_, _) => MovePrinter(-1));
+        _downPrinter = Ui.Button("Move Down", (_, _) => MovePrinter(1));
         _signIn = Ui.Button("Sign In…", async (_, _) => await SignInOrOutAsync());
         _checkUpdates = Ui.Button("Check for Updates", async (_, _) => await CheckUpdatesAsync());
         _updateApp = Ui.Button("Update App", async (_, _) => await UpdateAppAsync());
@@ -301,35 +307,81 @@ sealed class SettingsForm : Form
 
     Control PrintersTab()
     {
-        _moonKey.UseSystemPasswordChar = true;
         _region.Items.AddRange(["Global", "China"]);
-        _printer.DisplayMember = nameof(PrinterChoice.Label);
-        var test = Ui.Button("Test", async (s, _) =>
-        {
-            var b = (Button)s!;
-            b.Enabled = false;
-            _moonStatus.ForeColor = Theme.SecondaryText;
-            _moonStatus.Text = "Testing…";
-            var r = await MoonrakerProbe.TestAsync(_app.Http, _moonUrl.Text, _moonKey.Text);
-            Ui.Report(_moonStatus, r.Ok, r.Message);
-            b.Enabled = true;
-        });
+        _printers.Columns.Add("Name", 130);
+        _printers.Columns.Add("Type", 80);
+        _printers.Columns.Add("Printer", 210);
+        _printers.SelectedIndexChanged += (_, _) => UpdatePrinterButtons();
+        _printers.DoubleClick += (_, _) => EditPrinter(SelectedPrinter);
         return Ui.Stack(
-            Ui.Heading("Klipper printer (Moonraker)"),
-            Ui.Text("Address"), Ui.Row(_moonUrl, test),
-            Ui.Text("API key"), _moonKey,
-            Ui.Hint("DeskYolk talks to Moonraker directly over your network. The key is stored encrypted on this PC."),
-            _moonStatus,
-            Ui.Heading("Bambu Lab printer"),
+            Ui.Heading("Printers"),
+            Ui.Hint($"Up to {Config.MaxPrinters} printers on DeskYolk's Printers page, in this order. " +
+                    "Klipper printers get full control; DeskYolk talks to Moonraker directly over your network."),
+            _printers,
+            Ui.Row(_addPrinter, _editPrinter, _removePrinter),
+            Ui.Row(_upPrinter, _downPrinter),
+            Ui.Heading("Bambu Lab account"),
             _bambuStatus,
             Ui.Row(Ui.Text("Region"), _region),
             Ui.Row(_signIn),
-            Ui.Text("Printer shown on DeskYolk"), _printer,
-            Ui.Hint("Status only (no camera), from your Bambu Lab account. Your printer stays in cloud mode."),
+            Ui.Hint("Bambu printers show status only (no camera), from your Bambu Lab account. They stay in cloud mode."),
             _bambuNote);
     }
 
-    sealed record PrinterChoice(string Serial, string Label);
+    int SelectedPrinter => _printers.SelectedIndices.Count > 0 ? _printers.SelectedIndices[0] : -1;
+
+    void FillPrinters(int select)
+    {
+        _printers.BeginUpdate();
+        _printers.Items.Clear();
+        foreach (var p in _printerList) _printers.Items.Add(new ListViewItem([p.Name, KindLabel(p.Kind), PrinterDetail(p)]));
+        if (select >= 0 && select < _printers.Items.Count) _printers.Items[select].Selected = true;
+        _printers.EndUpdate();
+        UpdatePrinterButtons();
+    }
+
+    static string KindLabel(string kind) => kind switch
+    {
+        PrinterEntry.Klipper => "Klipper",
+        PrinterEntry.Bambu => "Bambu Lab",
+        PrinterEntry.OctoPrint => "OctoPrint",
+        _ => kind,
+    };
+
+    string PrinterDetail(PrinterEntry p) => p.Kind switch
+    {
+        PrinterEntry.Klipper => p.Url ?? "",
+        PrinterEntry.Bambu => _bambuDevices.FirstOrDefault(d => d.Serial == p.Serial) is { } d ? $"{d.Name} ({d.Model})" : p.Serial ?? "",
+        _ => "",
+    };
+
+    void UpdatePrinterButtons()
+    {
+        int i = SelectedPrinter;
+        _addPrinter.Enabled = _printerList.Count < Config.MaxPrinters;
+        _editPrinter.Enabled = _removePrinter.Enabled = i >= 0;
+        _upPrinter.Enabled = i > 0;
+        _downPrinter.Enabled = i >= 0 && i < _printerList.Count - 1;
+    }
+
+    void EditPrinter(int index)
+    {
+        if (index < 0 && _printerList.Count >= Config.MaxPrinters) return;
+        using var d = new PrinterEditDialog(index >= 0 ? _printerList[index].Clone() : null, _app.Http,
+            _app.Bambu.Tokens is not null, _bambuDevices);
+        if (d.ShowDialog(this) != DialogResult.OK || d.Result is null) return;
+        if (index >= 0) _printerList[index] = d.Result;
+        else { _printerList.Add(d.Result); index = _printerList.Count - 1; }
+        FillPrinters(index);
+    }
+
+    void MovePrinter(int delta)
+    {
+        int i = SelectedPrinter, j = i + delta;
+        if (i < 0 || j < 0 || j >= _printerList.Count) return;
+        (_printerList[i], _printerList[j]) = (_printerList[j], _printerList[i]);
+        FillPrinters(j);
+    }
 
     async Task RefreshPrintersAsync()
     {
@@ -337,17 +389,19 @@ sealed class SettingsForm : Form
         _bambuStatus.Text = signedIn ? "Signed in." : "Not signed in.";
         _signIn.Text = signedIn ? "Sign Out" : "Sign In…";
         _region.Enabled = !signedIn;
-        _printer.Items.Clear();
-        _printer.Enabled = signedIn;
-        if (!signedIn) { _bambuNote.Text = ""; return; }
+        _bambuDevices = [];
+        if (!signedIn)
+        {
+            _bambuNote.Text = "";
+            if (!IsDisposed) FillPrinters(SelectedPrinter);
+            return;
+        }
         IReadOnlyList<BambuDevice> devices;
         try { devices = await _app.Bambu.DevicesAsync(); }
         catch (Exception) { devices = []; }
-        foreach (var d in devices)
-            _printer.Items.Add(new PrinterChoice(d.Serial, $"{d.Name} ({d.Model}){(d.Online ? "" : " – offline")}"));
-        var current = _printer.Items.Cast<PrinterChoice>().FirstOrDefault(p => p.Serial == _config.BambuSerial);
-        if (current is null && _printer.Items.Count == 1) current = (PrinterChoice?)_printer.Items[0];
-        _printer.SelectedItem = current;
+        if (IsDisposed) return;
+        _bambuDevices = devices;
+        FillPrinters(SelectedPrinter);
         if (devices.Count == 0) Ui.Report(_bambuNote, false, "No printers found on this Bambu Lab account.");
         else _bambuNote.Text = "";
     }
@@ -356,11 +410,10 @@ sealed class SettingsForm : Form
     {
         if (_app.Bambu.Tokens is not null)
         {
-            if (MessageBox.Show(this, "Sign out of Bambu Lab? DeskYolk will stop showing the Bambu printer.",
+            if (MessageBox.Show(this, "Sign out of Bambu Lab? DeskYolk will stop showing your Bambu printers' status.",
                     "Sign Out", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
             _app.Bambu.SignOut();
-            _config.BambuSerial = null;
             await _app.SettingsSavedAsync(addressChanged: false);
         }
         else
@@ -455,8 +508,7 @@ sealed class SettingsForm : Form
         UpdateBoard();
         _address.Text = _config.ManualAddress ?? "";
         FillApps(-1);
-        _moonUrl.Text = _config.MoonrakerUrl ?? "";
-        _moonKey.Text = _config.MoonrakerKey ?? "";
+        FillPrinters(-1);
         _region.SelectedIndex = string.Equals(_config.BambuRegion, "china", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         _city.Text = _config.City;
         _units.SelectedIndex = _config.Fahrenheit ? 1 : 0;
@@ -475,12 +527,6 @@ sealed class SettingsForm : Form
 
     bool Save()
     {
-        var url = _moonUrl.Text.Trim();
-        if (url.Length > 0 && !(Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme is "http" or "https"))
-        {
-            Ui.Report(_moonStatus, false, "Enter the printer's address, like http://192.168.1.50:7125");
-            return false;
-        }
         var home = _homeActions.Select(c => Config.PcActions[Math.Max(0, c.SelectedIndex)].Id).ToList();
         if (home.Distinct().Count() != 3)
         {
@@ -495,9 +541,7 @@ sealed class SettingsForm : Form
 
         _config.ManualAddress = address.Length > 0 ? address : null;
         _config.Apps = _appList.ToList();
-        _config.MoonrakerUrl = url.Length > 0 ? url : null;
-        _config.MoonrakerKey = _moonKey.Text.Trim() is { Length: > 0 } k ? k : null;
-        if (_printer.SelectedItem is PrinterChoice p) _config.BambuSerial = p.Serial;
+        _config.Printers = _printerList.Select(p => p.Clone()).ToList();
         _config.City = city;
         _config.Fahrenheit = fahrenheit;
         _config.HomeActions = home;

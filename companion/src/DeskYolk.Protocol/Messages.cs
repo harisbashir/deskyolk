@@ -28,15 +28,25 @@ public sealed record AppSlot(byte Slot, string Name, uint IconId);
 
 public sealed record AppsMessage(IReadOnlyList<AppSlot> Apps);
 
-public sealed record BoardConfig(string? MoonrakerUrl, string? MoonrakerKey, byte? Brightness, ushort? IdleDimS);
+/// <summary>A printer slot on the board. Kind is klipper, bambu or octoprint; Url and Key are Klipper's.</summary>
+public sealed record BoardPrinter(string Kind, string Name, string? Url = null, string? Key = null);
+
+/// <summary>
+/// Board settings. Printers null leaves the board's list alone; it is also sent as the pre-0.4 "moonraker"
+/// group (its first Klipper printer) so an older board keeps working until it updates.
+/// </summary>
+public sealed record BoardConfig(IReadOnlyList<BoardPrinter>? Printers, byte? Brightness, ushort? IdleDimS);
 
 public enum BambuPhase { NotSetUp, Offline, Idle, Preparing, Printing, Paused, Finished, Failed }
 
-/// <summary>The Bambu printer as the board shows it. Color is 0xFFRRGGBB of the loaded spool, 0 for none.</summary>
+/// <summary>A Bambu printer as the board shows it. Color is 0xFFRRGGBB of the loaded spool, 0 for none.</summary>
 public sealed record BambuStatus(BambuPhase Phase, string File, int Pct, int RemainMin, int Layer, int Layers,
     float Nozzle, float NozzleTarget, float Bed, float BedTarget, uint Color, string Error, bool TokenExpired)
 {
     public static readonly BambuStatus NotSetUp = new(BambuPhase.NotSetUp, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, "", false);
+
+    /// <summary>The board's printer slot this is for; null means its first Bambu printer.</summary>
+    public int? Slot { get; init; }
 }
 
 /// <summary>Current weather. Kind is one of clear, partly, cloudy, fog, drizzle, rain, snow, storm.</summary>

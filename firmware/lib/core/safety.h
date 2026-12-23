@@ -1,5 +1,5 @@
 #pragma once
-// Which Sovol commands are allowed in a given printer state. Pages check the
+// Which Klipper commands are allowed in a given printer state. Pages check the
 // newest state at send time, not the state the screen was drawn from.
 // Reasons are user-facing copy.
 #include "moonraker_model.h"

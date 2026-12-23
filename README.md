@@ -25,12 +25,12 @@ Plugged into the PC it talks over USB. Unplug it and carry it to another room an
 
 | | |
 |---|---|
-| <img src="docs/images/home.png" width="320" alt="Home page"> | **Home**: clock and weather, compact PC stats, both printers, three quick PC actions and 10/30-minute goal timers. |
+| <img src="docs/images/home.png" width="320" alt="Home page"> | **Home**: clock and weather, compact PC stats, the two printers that matter most right now (printing first), three quick PC actions and 10/30-minute goal timers. |
 | <img src="docs/images/pc.png" width="320" alt="PC page"> | **PC**: rings for CPU and GPU load, temperature and fan speed, plus RAM and VRAM use. |
 | <img src="docs/images/apps.png" width="320" alt="Apps page"> | **Apps**: up to six one-tap launchers for apps on your PC, and six PC actions below them: mic mute, audio output, screenshot, lock, sleep and Wake-on-LAN. |
 | <img src="docs/images/music.png" width="320" alt="Music page"> | **Music**: what's playing (Spotify or any Windows media session) with album art, play/pause, next, previous, volume and mute, and a button that opens Spotify (or your default music app). |
-| <img src="docs/images/printers.png" width="320" alt="Printers page"> | **Printers**: live status for a Klipper/Moonraker printer and a Bambu Lab printer. Bambu status comes from Bambu's cloud through the PC app and is read-only. |
-| <img src="docs/images/sovol.png" width="320" alt="Klipper printer detail view"> | **Klipper controls**: tap the Klipper printer for temperatures, pause, resume and cancel, starting a print from its files, macros and more. |
+| <img src="docs/images/printers.png" width="320" alt="Printers page"> | **Printers**: live status for up to six printers, any mix of Klipper/Moonraker and Bambu Lab, two cards per row. Scroll down for more. Bambu status comes from Bambu's cloud through the PC app and is read-only. |
+| <img src="docs/images/klipper.png" width="320" alt="Klipper printer detail view"> | **Klipper controls**: tap a Klipper printer for temperatures, pause, resume and cancel, starting a print from its files, macros and more. |
 
 Pages are modules, so new ones are easy to add (see [Adding a page](docs/adding-a-page.md)).
 
@@ -38,9 +38,9 @@ Pages are modules, so new ones are easy to add (see [Adding a page](docs/adding-
 
 - An **ESP32-2432S028** ("Cheap Yellow Display", CYD). The USB-C variant with the CH340 serial chip is the one tested; boards with ST7789 and ILI9341 panels both work.
 - A **USB data cable** (some cables only charge).
-- A **Windows 10 or 11 PC** for the companion app. Without it the board still shows the clock, timers and Klipper printer.
+- A **Windows 10 or 11 PC** for the companion app. Without it the board still shows the clock, timers and Klipper printers.
 - **Chrome or Edge** on a desktop, to flash the board from the browser.
-- Optional: a Klipper printer with Moonraker, and/or a Bambu Lab printer.
+- Optional: up to six printers: Klipper with Moonraker and/or Bambu Lab. OctoPrint support is planned.
 
 ## Setup
 
@@ -92,7 +92,7 @@ Double-click the tray icon to open Settings.
 | **Board** | Connection, the board's address, sensors (PawnIO), **Check for Updates**, pairing |
 | **Home** | Weather city and units, the three quick actions on the Home page, Wake-on-LAN details |
 | **Apps** | The six app buttons (any program or shortcut); their icons are sent to the board |
-| **Printers** | Moonraker address (for example `http://192.168.1.50:7125`) and optional API key; Bambu Lab sign-in |
+| **Printers** | Up to six printers in order. Add a Klipper printer by its Moonraker address (for example `http://192.168.1.50:7125`) and optional API key. Add a Bambu printer by signing in to Bambu Lab once and picking it from your account. |
 | **Display** | Brightness and dimming when idle |
 
 Your Bambu Lab password is used once to sign in and is never stored. The sign-in token is encrypted for your Windows account. Weather comes from [Open-Meteo](https://open-meteo.com); only the city name is sent.

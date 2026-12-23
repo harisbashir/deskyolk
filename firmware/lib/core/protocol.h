@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "bambu_model.h"
+#include "printer_slot.h"
 
 constexpr uint32_t kProtocolVersion = 1;
 
@@ -40,9 +41,10 @@ struct AppList {
 };
 
 struct ConfigMsg {
-  bool has_moonraker;
-  char moonraker_url[96];
-  char moonraker_key[64];
+  // "printers" replaces the whole list. A config with only the old single
+  // "moonraker" group (companion 0.3.x) is turned into a list here too.
+  bool has_printers;
+  PrinterList printers;
   bool has_brightness;
   uint8_t brightness;
   bool has_idle_dim;
@@ -108,6 +110,7 @@ enum class MsgType {
 
 struct ParsedMsg {
   MsgType type;
+  int8_t slot;  // Bambu: the printer slot it describes; -1 none sent, -2 out of range
   union {
     HelloMsg hello;
     AuthMsg auth;
@@ -127,6 +130,10 @@ struct ParsedMsg {
 // Parses one text frame. Never crashes on bad input; returns Unknown for
 // malformed JSON or an unknown "t".
 MsgType protocol_parse(const char* json, size_t len, ParsedMsg& out);
+
+// The list an old single-printer setup stands for: a Klipper printer when
+// url is set, then one Bambu printer.
+void protocol_legacy_printers(const char* url, const char* key, PrinterList& out);
 
 // Writes {"t":"cmd","cmd":<cmd>} plus "slot" (app.launch) or "value" (others)
 // when arg >= 0. Returns bytes written (without NUL), 0 if it does not fit.

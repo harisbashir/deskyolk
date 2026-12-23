@@ -192,3 +192,131 @@ sealed class BambuSignInDialog : Form
         _status.Text = "";
     }
 }
+
+/// <summary>Adds or edits one printer: a Klipper printer by its Moonraker address, or a Bambu printer from the signed-in account.</summary>
+sealed class PrinterEditDialog : Form
+{
+    static readonly string[] Kinds = [PrinterEntry.Klipper, PrinterEntry.Bambu];
+
+    readonly PrinterEntry _entry;
+    readonly HttpClient _http;
+    readonly ComboBox _kind = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
+    readonly TextBox _name = Ui.Field(300, "Voron 2.4");
+    readonly TextBox _url = Ui.Field(300, "http://192.168.1.50:7125");
+    readonly TextBox _key = Ui.Field(300, "Only if Moonraker requires one");
+    readonly ComboBox _device = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
+    readonly FlowLayoutPanel _klipper, _bambu;
+    readonly Label _status = Ui.Status();
+
+    sealed record DeviceChoice(string Serial, string Name, string Label);
+
+    public PrinterEntry? Result { get; private set; }
+
+    public PrinterEditDialog(PrinterEntry? entry, HttpClient http, bool bambuSignedIn, IReadOnlyList<BambuDevice> devices)
+    {
+        _entry = entry ?? new PrinterEntry();
+        _http = http;
+        Ui.SetupDialog(this, entry is null ? "Add Printer" : "Edit Printer");
+        _kind.Items.AddRange(["Klipper (Moonraker)", "Bambu Lab"]);
+        _name.MaxLength = Config.MaxPrinterName;
+        _url.MaxLength = 95;
+        _key.MaxLength = 63;
+        _key.UseSystemPasswordChar = true;
+        _name.Text = _entry.Name;
+        _url.Text = _entry.Url ?? "";
+        _key.Text = _entry.Key ?? "";
+
+        _device.DisplayMember = nameof(DeviceChoice.Label);
+        foreach (var d in devices)
+            _device.Items.Add(new DeviceChoice(d.Serial, d.Name, $"{d.Name} ({d.Model}){(d.Online ? "" : " – offline")}"));
+        if (_entry.Serial is { Length: > 0 } serial && !devices.Any(d => d.Serial == serial))
+            _device.Items.Add(new DeviceChoice(serial, "", bambuSignedIn ? $"{serial} (not on this account)" : serial));
+        _device.SelectedItem = _device.Items.Cast<DeviceChoice>().FirstOrDefault(d => d.Serial == _entry.Serial)
+                               ?? (_device.Items.Count == 1 ? _device.Items[0] : null);
+        _device.SelectedIndexChanged += (_, _) =>
+        {
+            if (_name.Text.Trim().Length == 0 && _device.SelectedItem is DeviceChoice { Name.Length: > 0 } c)
+                _name.Text = c.Name.Length > Config.MaxPrinterName ? c.Name[..Config.MaxPrinterName] : c.Name;
+        };
+
+        var test = Ui.Button("Test", async (s, _) =>
+        {
+            var b = (Button)s!;
+            b.Enabled = false;
+            _status.ForeColor = Theme.SecondaryText;
+            _status.Text = "Testing…";
+            var r = await MoonrakerProbe.TestAsync(_http, _url.Text, _key.Text);
+            if (IsDisposed) return;
+            Ui.Report(_status, r.Ok, r.Message);
+            b.Enabled = true;
+        });
+        _klipper = Ui.Stack(
+            Ui.Text("Address"), Ui.Row(_url, test),
+            Ui.Text("API key"), _key,
+            Ui.Hint("DeskYolk talks to Moonraker directly over your network. The key is stored encrypted on this PC.", 380));
+        _bambu = Ui.Stack(
+            Ui.Text("Printer on your Bambu Lab account"), _device,
+            Ui.Hint(bambuSignedIn
+                ? "Status only (no camera)."
+                : "Sign in to Bambu Lab under Bambu Lab account on the Printers tab first.", 380));
+        foreach (var p in new[] { _klipper, _bambu })
+        {
+            p.Padding = Padding.Empty;
+            p.Dock = DockStyle.None;
+            p.AutoScroll = false;
+        }
+        _kind.SelectedIndexChanged += (_, _) => ShowKind();
+        _kind.SelectedIndex = Math.Max(0, Array.IndexOf(Kinds, _entry.Kind));
+
+        var ok = Ui.Button("OK", (_, _) => Accept());
+        var cancel = Ui.Button("Cancel");
+        cancel.DialogResult = DialogResult.Cancel;
+        AcceptButton = ok;
+        CancelButton = cancel;
+        Controls.Add(Ui.Stack(
+            Ui.Text("Type"), _kind,
+            Ui.Text("Name on DeskYolk"), _name,
+            _klipper, _bambu,
+            _status,
+            Ui.Row(ok, cancel)));
+    }
+
+    string Kind => Kinds[Math.Max(0, _kind.SelectedIndex)];
+
+    void ShowKind()
+    {
+        _klipper.Visible = Kind == PrinterEntry.Klipper;
+        _bambu.Visible = Kind == PrinterEntry.Bambu;
+        _status.Text = "";
+    }
+
+    void Accept()
+    {
+        var name = _name.Text.Trim();
+        if (name.Length == 0) { Ui.Report(_status, false, "Give the printer a name."); return; }
+        var r = _entry.Clone();
+        r.Kind = Kind;
+        r.Name = name;
+        if (Kind == PrinterEntry.Klipper)
+        {
+            var url = _url.Text.Trim();
+            if (!(Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme is "http" or "https"))
+            {
+                Ui.Report(_status, false, "Enter the printer's address, like http://192.168.1.50:7125");
+                return;
+            }
+            r.Url = url;
+            r.Key = _key.Text.Trim() is { Length: > 0 } k ? k : null;
+            r.Serial = null;
+        }
+        else
+        {
+            if (_device.SelectedItem is not DeviceChoice c) { Ui.Report(_status, false, "Pick a printer from your Bambu Lab account."); return; }
+            r.Serial = c.Serial;
+            r.Url = r.Key = null;
+        }
+        Result = r;
+        DialogResult = DialogResult.OK;
+        Close();
+    }
+}

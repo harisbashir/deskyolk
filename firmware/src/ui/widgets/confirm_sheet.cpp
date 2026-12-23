@@ -83,3 +83,8 @@ void confirm_sheet_show(const char* title, const char* body, const char* confirm
   sheet_button(row, cancel_label ? cancel_label : "Cancel", theme::control(), on_cancel);
   sheet_button(row, confirm_label, destructive ? theme::destructive() : theme::accent(), on_confirm);
 }
+
+void confirm_sheet_dismiss() {
+  g_pending = Pending{nullptr, nullptr};
+  close_sheet();
+}
